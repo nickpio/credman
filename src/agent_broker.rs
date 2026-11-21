@@ -1,9 +1,5 @@
 //! Bounded trusted-supervisor entrypoint. Workload identity is bound to an owned socket, never JSON.
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -13,11 +9,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::agent::{AuthenticatedContext, CredentialKind, DurableVault, Error, Field, Fields,
+use crate::agent::{AuditEvent, AuthenticatedContext, CredentialKind, DurableVault, Error, Field, Fields,
     GenerationPolicy, Mutation, Permission, PrivateAction, PrivateUse, SecretInput, TaskApproval};
 use crate::agent_https::{Destination, PreparedHttps};
-use crate::agent_ipc::{fits_frame, strict_json, FramedChannel};
-use crate::agent_bridge::{Listener, Sessions};
+use crate::agent_ipc::{fits_frame, strict_json, FramedChannel, PartialFrame};
+use crate::agent_bridge::{check_uid, Listener, Sessions};
+use crate::platform::{self, Descriptor, Interest, Pollable, Stream};
 
 pub(crate) const MIN_LIFETIME_SECS: u64 = 60;
 pub(crate) const MAX_LIFETIME_SECS: u64 = 86_400;
@@ -27,9 +24,9 @@ fn default_lifetime() -> u64 { DEFAULT_LIFETIME_SECS }
 
 pub(crate) struct RunOptions {
     pub(crate) directory: PathBuf,
-    pub(crate) seed_fd: RawFd,
-    pub(crate) config_fd: RawFd,
-    pub(crate) admin_fd: RawFd,
+    pub(crate) seed_fd: Descriptor,
+    pub(crate) config_fd: Descriptor,
+    pub(crate) admin_fd: Descriptor,
     pub(crate) create: bool,
     pub(crate) bridge_socket: Option<PathBuf>,
 }
@@ -61,7 +58,7 @@ fn bounded_lifetime(secs: u64) -> Result<u64, Error> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PeerConfig { fd: RawFd, principal: String }
+struct PeerConfig { fd: Descriptor, principal: String }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -127,12 +124,20 @@ impl AdminRequest {
 }
 
 struct Peer {
-    fd: RawFd,
+    fd: Pollable,
     channel: FramedChannel,
+    partial: PartialFrame,
     context: AuthenticatedContext,
     session: Option<Uuid>,
     admin: bool,
     active: bool,
+}
+
+struct PendingAdmission {
+    fd: Pollable,
+    channel: FramedChannel,
+    partial: PartialFrame,
+    deadline: Instant,
 }
 
 fn now() -> i64 { Utc::now().timestamp() }
@@ -140,6 +145,29 @@ fn identifier(value: &str) -> bool { !value.is_empty() && value.len() <= 2048 }
 fn failure(error: Error) -> Value { json!({"ok": false, "error": error.to_string()}) }
 fn serving(now: Instant, deadline: Instant, last_request: Instant, idle: Option<Duration>) -> bool {
     now < deadline && idle.is_none_or(|limit| now.saturating_duration_since(last_request) < limit)
+}
+fn poll_timeout_ms(
+    now: Instant,
+    deadline: Instant,
+    last_request: Instant,
+    idle: Option<Duration>,
+    fast: bool,
+) -> i32 {
+    let cap = if fast { Duration::from_millis(100) } else { Duration::from_secs(1) };
+    let mut remaining = deadline.saturating_duration_since(now).min(cap);
+    if let Some(limit) = idle {
+        let idle_remaining = limit.saturating_sub(now.saturating_duration_since(last_request));
+        remaining = remaining.min(idle_remaining);
+    }
+    if remaining.is_zero() { return 0; }
+    i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX).max(1)
+}
+fn audit_page(events: Vec<AuditEvent>, offset: usize) -> Result<Value, Error> {
+    let items = events.into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<Value>, _>>()
+        .map_err(|_| Error::Invalid)?;
+    crate::agent::bounded_page("events", items, offset)
 }
 fn attach_runtime(mut status: Value, sessions: &Sessions, now_ts: i64, deadline_secs: u64) -> Value {
     let (live, pending) = sessions.census(now_ts);
@@ -151,76 +179,32 @@ fn attach_runtime(mut status: Value, sessions: &Sessions, now_ts: i64, deadline_
     status
 }
 
-pub(crate) fn open_fd(fd: RawFd) -> Result<(), Error> {
-    // SAFETY: F_GETFD has no pointer arguments and cannot transfer descriptor ownership.
-    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 { return Err(Error::Invalid); }
-    // SAFETY: the previous check established a live descriptor in this single-threaded entrypoint.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 { return Err(Error::Invalid); }
-    Ok(())
+pub(crate) fn open_fd(fd: Descriptor) -> Result<(), Error> {
+    platform::claim(fd).map_err(|_| Error::Invalid)
 }
 
-pub(crate) fn read_fd(fd: RawFd, limit: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    open_fd(fd)?;
-    // SAFETY: the supervisor transfers this validated unique descriptor to the broker.
-    let file = unsafe { File::from_raw_fd(fd) };
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take((limit + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Invalid)?;
-    if bytes.len() > limit { return Err(Error::Invalid); }
-    Ok(bytes)
+pub(crate) fn read_fd(fd: Descriptor, limit: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    platform::read_descriptor(fd, limit).map_err(|_| Error::Invalid)
 }
 
-pub(crate) fn close_unlisted(keep: &BTreeSet<RawFd>) -> Result<(), Error> {
-    let mut descriptors = Vec::new();
-    for entry in std::fs::read_dir("/proc/self/fd").map_err(|_| Error::Invalid)? {
-        let entry = entry.map_err(|_| Error::Invalid)?;
-        let fd: RawFd = entry.file_name().to_str().ok_or(Error::Invalid)?.parse().map_err(|_| Error::Invalid)?;
-        if fd > 2 && !keep.contains(&fd) { descriptors.push(fd); }
-    }
-    for fd in descriptors {
-        // SAFETY: closing an integer descriptor has no memory-safety preconditions. The proc iterator is gone.
-        if unsafe { libc::close(fd) } < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
-            return Err(Error::Invalid);
-        }
-    }
-    Ok(())
+pub(crate) fn close_unlisted(keep: &BTreeSet<Descriptor>) -> Result<(), Error> {
+    platform::close_unlisted(keep).map_err(|_| Error::Invalid)
 }
 
-fn socket(fd: RawFd) -> Result<UnixStream, Error> {
-    open_fd(fd)?;
-    for (option, expected) in [(libc::SO_DOMAIN, libc::AF_UNIX), (libc::SO_TYPE, libc::SOCK_STREAM)] {
-        let mut value: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&value) as libc::socklen_t;
-        // SAFETY: value and size are valid output allocations for the specified integer socket options.
-        let result = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, option,
-            (&mut value as *mut libc::c_int).cast(), &mut size) };
-        if result < 0 || value != expected { return Err(Error::Invalid); }
-    }
-    // SAFETY: fd is an exclusively transferred, validated AF_UNIX stream descriptor.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    stream.peer_addr().map_err(|_| Error::Invalid)?;
-    Ok(stream)
+fn socket(fd: Descriptor) -> Result<Stream, Error> {
+    platform::stream_from_descriptor(fd).map_err(|_| Error::Invalid)
 }
 
-fn distinct_sockets(fds: impl Iterator<Item = RawFd>) -> Result<(), Error> {
-    let mut identities = BTreeSet::new();
-    for fd in fds {
-        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: metadata is a valid output allocation and fd was checked before this call.
-        if unsafe { libc::fstat(fd, metadata.as_mut_ptr()) } < 0 { return Err(Error::Invalid); }
-        // SAFETY: successful fstat initialized the complete structure.
-        let metadata = unsafe { metadata.assume_init() };
-        if metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK
-            || !identities.insert((metadata.st_dev, metadata.st_ino)) { return Err(Error::Invalid); }
-    }
-    Ok(())
+fn distinct_sockets(fds: impl Iterator<Item = Descriptor>) -> Result<(), Error> {
+    platform::distinct_sockets(fds).map_err(|_| Error::Invalid)
 }
 
-fn peer(fd: RawFd, context: AuthenticatedContext, admin: bool) -> Result<Peer, Error> {
+fn peer(fd: Descriptor, context: AuthenticatedContext, admin: bool) -> Result<Peer, Error> {
     let stream = socket(fd)?;
-    let raw = stream.as_raw_fd();
+    let raw = Pollable::of(&stream);
     let channel = FramedChannel::new(stream, Duration::from_secs(5), Duration::from_secs(5))
         .map_err(|_| Error::Invalid)?;
-    Ok(Peer { fd: raw, channel, context, session: None, admin, active: true })
+    Ok(Peer { fd: raw, channel, partial: PartialFrame::new(), context, session: None, admin, active: true })
 }
 
 fn work(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: WorkRequest,
@@ -254,9 +238,14 @@ fn work(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: WorkReque
 fn admin(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: AdminRequest,
     sessions: &mut Sessions, destinations: &[Destination], deadline: Instant) -> Result<(Value, bool), Error> {
     match request {
-        // Human-issued grants may include SecretRead. The core still checks the
-        // human task's scope; workload peers always pass validate_agent below.
-        AdminRequest::Work(WorkRequest::Mutate { task, request, mutation: mutation @ Mutation::Share { .. } }) => {
+        // Human-issued grants may include SecretRead, and human-issued patches may
+        // update secret fields. The core still checks the human task's scope;
+        // workload peers always pass validate_agent below.
+        AdminRequest::Work(WorkRequest::Mutate {
+            task,
+            request,
+            mutation: mutation @ (Mutation::Share { .. } | Mutation::Patch { .. }),
+        }) => {
             let receipt = owner.mutate(ctx, task, request, mutation, now())?;
             Ok((json!({"ok": true, "receipt": receipt}), false))
         }
@@ -273,7 +262,8 @@ fn admin(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: AdminReq
             AdminControl::Status => {
                 let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
                 let status = owner.operational_status(ctx)?;
-                Ok((attach_runtime(status, sessions, now(), secs), false))
+                let clock_now = owner.session_clock(now()).unwrap_or_else(|_| now());
+                Ok((attach_runtime(status, sessions, clock_now, secs), false))
             }
             AdminControl::Shutdown => Ok((json!({"ok": true}), true)),
             AdminControl::Approve { approval } => {
@@ -285,7 +275,7 @@ fn admin(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: AdminReq
                 Ok((json!({"ok": true}), false))
             }
             AdminControl::IssueSession { principal, tasks, expires_at } => {
-                let current = now();
+                let current = owner.enforce_session_clock(now())?;
                 let issued = sessions.issue(principal, tasks, expires_at, current, |ids, who| {
                     owner.validate_session_tasks(ctx, who, ids, current)
                 })?;
@@ -300,13 +290,7 @@ fn admin(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: AdminReq
             AdminControl::ListGrants { offset, record } => Ok((owner.list_grants(ctx, offset, record)?, false)),
             AdminControl::ListSessions { offset } =>
                 Ok((sessions.list(ctx.owner(), ctx.workspace(), offset)?, false)),
-            AdminControl::Audit { offset } => {
-                let all = owner.audit_events(ctx)?;
-                let total = all.len();
-                let events: Vec<_> = all.into_iter().skip(offset).take(100).collect();
-                let has_more = offset.saturating_add(events.len()) < total;
-                Ok((json!({"ok": true, "events": events, "total": total, "has_more": has_more}), false))
-            }
+            AdminControl::Audit { offset } => Ok((audit_page(owner.audit_events(ctx)?, offset)?, false)),
         },
     }
 }
@@ -314,11 +298,10 @@ fn admin(owner: &mut DurableVault, ctx: &AuthenticatedContext, request: AdminReq
 /// This is a trusted supervisor protocol, not authentication of arbitrary same-UID callers.
 /// The supervisor must close transferred endpoint duplicates and provide private stdout/stderr.
 pub(crate) fn harden() -> Result<(), Error> {
-    // SAFETY: prctl integer options do not dereference pointers; limits affect this child only.
-    let hardened = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-        && libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 };
-    if !hardened { return Err(Error::Invalid); }
-    Ok(())
+    platform::harden().map_err(|error| match error.kind() {
+        std::io::ErrorKind::Unsupported => Error::Unsupported,
+        _ => Error::Invalid,
+    })
 }
 
 pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
@@ -366,39 +349,77 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
     drop(seed);
     drop(seed_bytes);
     let deadline = Instant::now().checked_add(Duration::from_secs(lifetime)).ok_or(Error::Invalid)?;
-    let session_deadline = now().checked_add(i64::try_from(lifetime).map_err(|_| Error::Invalid)?).ok_or(Error::Invalid)?;
+    let session_clock_start = owner.session_clock(now()).unwrap_or_else(|_| now());
+    let session_deadline = session_clock_start.checked_add(i64::try_from(lifetime).map_err(|_| Error::Invalid)?).ok_or(Error::Invalid)?;
     let mut sessions = Sessions::new(config.owner, config.workspace, session_admin, options.bridge_socket, session_deadline);
     let idle = idle_secs.map(Duration::from_secs);
     let mut last_request = Instant::now();
+    let mut pending: Vec<PendingAdmission> = Vec::new();
     loop {
-        if !serving(Instant::now(), deadline, last_request, idle) { return Ok(()); }
+        let loop_now = Instant::now();
+        if !serving(loop_now, deadline, last_request, idle) { return Ok(()); }
+        let clock_state = owner.session_clock(now());
+        if clock_state.is_err() {
+            pending.clear();
+        } else {
+            pending.retain(|entry| entry.deadline > loop_now);
+        }
         for p in &mut peers {
-            if p.session.is_some_and(|id| !sessions.live(id, now())) { p.active = false; }
+            if p.session.is_some_and(|id| clock_state.is_ok_and(|effective| !sessions.live(id, effective))) {
+                p.active = false;
+            }
+            if p.active && p.channel.check_deadline(&p.partial).is_err() {
+                p.active = false;
+                if p.admin { return Err(Error::InteractionRequired); }
+            }
         }
         peers.retain(|p| {
             if !p.active { if let Some(id) = p.session { sessions.revoke(id); } }
             p.active
         });
-        let mut polls: Vec<_> = peers.iter().map(|p| libc::pollfd {
-            fd: if p.active { p.fd } else { -1 }, events: libc::POLLIN, revents: 0,
-        }).collect();
-        if let Some(listener) = &listener {
-            polls.push(libc::pollfd { fd: listener.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let peer_count = peers.len();
+        let pending_count = pending.len();
+        let listener_fd = if pending_count < crate::agent_bridge::CAPACITY {
+            listener.as_ref().map(|l| Pollable::listener(&l.socket))
+        } else {
+            None
+        };
+        let mut polls = Vec::with_capacity(peer_count + pending_count + usize::from(listener_fd.is_some()));
+        for p in &peers {
+            polls.push(Interest::read(p.active.then_some(p.fd)));
         }
-        // SAFETY: polls is an initialized contiguous allocation of the supplied count.
-        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 1000) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; }
+        for entry in &pending {
+            polls.push(Interest::read(Some(entry.fd)));
+        }
+        if let Some(fd) = listener_fd {
+            polls.push(Interest::read(Some(fd)));
+        }
+        let fast = !pending.is_empty() || peers.iter().any(|p| p.partial.in_progress());
+        let timeout_ms = poll_timeout_ms(Instant::now(), deadline, last_request, idle, fast);
+        if let Err(error) = platform::wait(&mut polls, timeout_ms) {
+            if error.kind() == std::io::ErrorKind::Interrupted { continue; }
             return Err(Error::InteractionRequired);
         }
-        let admission_ready = listener.is_some() && polls.last().is_some_and(|p| p.revents & libc::POLLIN != 0);
-        for (p, readiness) in peers.iter_mut().zip(polls) {
+        let peer_polls = &polls[..peer_count];
+        let pending_polls = &polls[peer_count..peer_count + pending_count];
+        let listener_ready = listener_fd.is_some()
+            && polls.get(peer_count + pending_count).is_some_and(Interest::readable);
+        for (p, readiness) in peers.iter_mut().zip(peer_polls) {
             if Instant::now() >= deadline { return Ok(()); }
-            if !p.active || readiness.revents == 0 { continue; }
-            if p.session.is_some_and(|id| !sessions.live(id, now())) { p.active = false; continue; }
-            let value = match p.channel.receive() {
-                Ok(value) => { last_request = Instant::now(); value }
-                Err(_) => { p.active = false; if p.admin { return Err(Error::InteractionRequired); } continue; }
+            if !p.active || !readiness.signaled() { continue; }
+            let clock_state = owner.session_clock(now());
+            if p.session.is_some_and(|id| clock_state.is_ok_and(|effective| !sessions.live(id, effective))) {
+                p.active = false;
+                continue;
+            }
+            let value = match p.channel.try_receive(&mut p.partial) {
+                Ok(Some(value)) => { last_request = Instant::now(); value }
+                Ok(None) => continue,
+                Err(_) => {
+                    p.active = false;
+                    if p.admin { return Err(Error::InteractionRequired); }
+                    continue;
+                }
             };
             if Instant::now() >= deadline { return Ok(()); }
             let ctx = &p.context;
@@ -406,11 +427,16 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
                 AdminRequest::parse(value)
                     .and_then(|r| admin(&mut owner, ctx, r, &mut sessions, &config.destinations, deadline))
             } else {
-                serde_json::from_value::<WorkRequest>(value).map_err(|_| Error::Invalid)
-                    .and_then(|r| {
-                        if p.session.is_some_and(|id| !sessions.permits(id, r.task(), now())) { return Err(Error::Denied); }
-                        work(&mut owner, ctx, r, &config.destinations)
-                    }).map(|v| (v, false))
+                match owner.enforce_session_clock(now()) {
+                    Err(clock_err) => Err(clock_err),
+                    Ok(effective) => serde_json::from_value::<WorkRequest>(value).map_err(|_| Error::Invalid)
+                        .and_then(|r| {
+                            if p.session.is_some_and(|id| !sessions.permits(id, r.task(), effective)) {
+                                return Err(Error::Denied);
+                            }
+                            work(&mut owner, ctx, r, &config.destinations)
+                        }).map(|v| (v, false)),
+                }
             };
             let (response, stop) = result.unwrap_or_else(|error| (failure(error), false));
             // Local response rejection must not poison an otherwise healthy capability.
@@ -421,23 +447,87 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
             }
             if stop { return Ok(()); }
         }
-        if admission_ready {
+        let mut remaining_pending = Vec::with_capacity(pending.len());
+        let pending_now = Instant::now();
+        for (mut entry, readiness) in pending.into_iter().zip(pending_polls) {
             if Instant::now() >= deadline { return Ok(()); }
-            if let Some(listener) = &listener {
-                if let Ok((stream, _)) = listener.socket.accept() {
-                    let fd = stream.as_raw_fd();
-                    open_fd(fd)?;
-                    if let Ok((id, context, channel)) = sessions.admit(stream, now()) {
-                        last_request = Instant::now();
-                        peers.push(Peer { fd, context, channel, session: Some(id), admin: false, active: true });
+            if entry.deadline <= pending_now { continue; }
+            if !readiness.signaled() {
+                if entry.channel.check_deadline(&entry.partial).is_ok() {
+                    remaining_pending.push(entry);
+                }
+                continue;
+            }
+            match entry.channel.try_receive(&mut entry.partial) {
+                Ok(None) => {
+                    if entry.deadline > Instant::now() && entry.channel.check_deadline(&entry.partial).is_ok() {
+                        remaining_pending.push(entry);
                     }
+                }
+                Ok(Some(value)) => {
+                    match owner.session_clock(now()) {
+                        Ok(effective) => {
+                            if let Ok((id, context, channel)) = sessions.complete_admit(entry.channel, value, effective) {
+                                last_request = Instant::now();
+                                peers.push(Peer {
+                                    fd: entry.fd,
+                                    channel,
+                                    partial: PartialFrame::new(),
+                                    context,
+                                    session: Some(id),
+                                    admin: false,
+                                    active: true,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            let _ = entry.channel.send(&json!({"ok":false,"error":"access denied"}));
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        pending = remaining_pending;
+        if let Some(listener) = listener.as_ref().filter(|_| listener_ready) {
+            while pending.len() < crate::agent_bridge::CAPACITY {
+                if Instant::now() >= deadline { return Ok(()); }
+                match listener.socket.accept() {
+                    Ok(stream) => {
+                        let fd = Pollable::of(&stream);
+                        if platform::claim_stream(&stream).is_err()
+                            || check_uid(&stream).is_err()
+                            || owner.session_clock(now()).is_err()
+                        {
+                            drop(stream);
+                            continue;
+                        }
+                        let Ok(channel) = FramedChannel::new(
+                            stream,
+                            Duration::from_secs(1),
+                            Duration::from_secs(1),
+                        ) else {
+                            continue;
+                        };
+                        let Some(entry_deadline) = Instant::now().checked_add(Duration::from_secs(1)) else {
+                            continue;
+                        };
+                        pending.push(PendingAdmission {
+                            fd,
+                            channel,
+                            partial: PartialFrame::new(),
+                            deadline: entry_deadline,
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -592,5 +682,167 @@ mod tests {
         assert!(AdminRequest::parse(json!({"op":"list_tasks","limit":1})).is_err());
         assert!(AdminRequest::parse(json!({"op":"list_grants","record":"not-a-uuid"})).is_err());
         assert!(AdminRequest::parse(json!({"op":"list_sessions","token":"synthetic-token"})).is_err());
+    }
+
+    #[test]
+    fn audit_pagination_uses_bounded_page_within_frame_limit() {
+        let events: Vec<_> = (0..60usize).map(|index| AuditEvent {
+            task: Uuid::from_u128(1),
+            record: Uuid::from_u128(2),
+            request: Some(Uuid::from_u128(index as u128 + 10)),
+            action: crate::agent::AuditAction::Mutation,
+            at: 100 + index as i64,
+            principal: "p".repeat(1500),
+        }).collect();
+        let mut offset = 0usize;
+        let mut seen = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let page = audit_page(events.clone(), offset).unwrap();
+            assert_eq!(page["ok"], true);
+            assert_eq!(page["total"], 60);
+            assert!(fits_frame(&page));
+            let batch = page["events"].as_array().unwrap();
+            assert!(!batch.is_empty());
+            if offset == 0 {
+                assert!(batch.len() < 60);
+                assert_eq!(page["has_more"], true);
+            }
+            seen += batch.len();
+            pages += 1;
+            if page["has_more"] != true { break; }
+            offset += batch.len();
+        }
+        assert_eq!(seen, 60);
+        assert!(pages >= 2);
+        let tail = audit_page(events, 60).unwrap();
+        assert_eq!(tail["ok"], true);
+        assert_eq!(tail["total"], 60);
+        assert_eq!(tail["has_more"], false);
+        assert!(tail["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn admin_can_patch_secret_values_while_workloads_cannot() {
+        let dir = platform::fixture::private_directory();
+        let seed = crate::crypto::generate_mnemonic().unwrap();
+        let mut owner = DurableVault::create(dir.path(), &seed).unwrap();
+        let admin_ctx = AuthenticatedContext::from_authenticated_admin(
+            "owner".into(), "human".into(), "project".into(),
+        );
+        let peer_ctx = AuthenticatedContext::from_authenticated_peer(
+            "owner".into(), "agent".into(), "project".into(),
+        );
+        let current = now();
+        let human_task = TaskApproval {
+            id: Uuid::new_v4(),
+            owner: "owner".into(),
+            principal: "human".into(),
+            workspace: "project".into(),
+            service: "svc".into(),
+            origin: "https://svc.example.invalid".into(),
+            fields: [Field::Label, Field::Username, Field::Password].into_iter().collect(),
+            permissions: [Permission::MetadataRead, Permission::SecretRead, Permission::SecretWrite]
+                .into_iter().collect(),
+            destinations: BTreeSet::new(),
+            expires_at: current + 3600,
+            share: None,
+        };
+        let agent_task = TaskApproval {
+            id: Uuid::new_v4(),
+            principal: "agent".into(),
+            ..human_task.clone()
+        };
+        let human_task_id = human_task.id;
+        let agent_task_id = agent_task.id;
+        owner.approve_task(&admin_ctx, human_task, current).unwrap();
+        owner.approve_task(&admin_ctx, agent_task, current).unwrap();
+
+        let mut sessions = Sessions::new(
+            "owner".into(), "project".into(), "human".into(), None, current + 3600,
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        let import_req = AdminRequest::parse(json!({
+            "op": "import_secret",
+            "task": human_task_id,
+            "request": Uuid::new_v4(),
+            "kind": "Login",
+            "values": {
+                "Username": "human-user",
+                "Password": "initial-synthetic-password"
+            }
+        })).unwrap();
+        let (imported, stop) = admin(&mut owner, &admin_ctx, import_req, &mut sessions, &[], deadline).unwrap();
+        assert!(!stop);
+        let record_id: Uuid = serde_json::from_value(imported["receipt"]["record"].clone()).unwrap();
+
+        let admin_patch = AdminRequest::parse(json!({
+            "op": "mutate",
+            "task": human_task_id,
+            "request": Uuid::new_v4(),
+            "mutation": {
+                "Patch": {
+                    "record": record_id,
+                    "expected": 1,
+                    "values": { "Password": "updated-synthetic-password" }
+                }
+            }
+        })).unwrap();
+        let (patched, stop) = admin(&mut owner, &admin_ctx, admin_patch, &mut sessions, &[], deadline).unwrap();
+        assert!(!stop);
+        assert_eq!(patched["ok"], true);
+        assert_eq!(patched["receipt"]["record"], json!(record_id));
+        assert_eq!(patched["receipt"]["revision"], 2);
+
+        let read_req = AdminRequest::parse(json!({
+            "op": "read_secret",
+            "task": human_task_id,
+            "record": record_id,
+            "fields": ["Password"]
+        })).unwrap();
+        let (disclosed, stop) = admin(&mut owner, &admin_ctx, read_req, &mut sessions, &[], deadline).unwrap();
+        assert!(!stop);
+        assert_eq!(disclosed["fields"]["Password"], "updated-synthetic-password");
+
+        let gen_req: WorkRequest = serde_json::from_value(json!({
+            "op": "generate",
+            "task": agent_task_id,
+            "request": Uuid::new_v4(),
+            "kind": "Login",
+            "username": "agent-user"
+        })).unwrap();
+        let generated = work(&mut owner, &peer_ctx, gen_req, &[]).unwrap();
+        let agent_record_id: Uuid = serde_json::from_value(generated["receipt"]["record"].clone()).unwrap();
+
+        let agent_secret_patch: WorkRequest = serde_json::from_value(json!({
+            "op": "mutate",
+            "task": agent_task_id,
+            "request": Uuid::new_v4(),
+            "mutation": {
+                "Patch": {
+                    "record": agent_record_id,
+                    "expected": 1,
+                    "values": { "Password": "blocked-synthetic-password" }
+                }
+            }
+        })).unwrap();
+        assert_eq!(work(&mut owner, &peer_ctx, agent_secret_patch, &[]), Err(Error::Denied));
+
+        let agent_meta_patch: WorkRequest = serde_json::from_value(json!({
+            "op": "mutate",
+            "task": agent_task_id,
+            "request": Uuid::new_v4(),
+            "mutation": {
+                "Patch": {
+                    "record": agent_record_id,
+                    "expected": 1,
+                    "values": { "Label": "allowed-label" }
+                }
+            }
+        })).unwrap();
+        let meta_reply = work(&mut owner, &peer_ctx, agent_meta_patch, &[]).unwrap();
+        assert_eq!(meta_reply["ok"], true);
+        assert_eq!(meta_reply["receipt"]["revision"], 2);
     }
 }

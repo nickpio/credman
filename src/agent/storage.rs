@@ -1,16 +1,12 @@
-//! Linux local-filesystem storage. All filenames are anchored to a private no-follow directory FD.
+//! Local-filesystem storage. All filenames are anchored to a private no-follow directory handle.
 //! An uncleared pending intent is an explicit recovery gate, never automatic replay permission.
 use super::*;
 use crate::crypto::{self, KdfParams, VaultKey, NONCE_LEN, SALT_LEN};
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
+use crate::platform::{Dir, Open};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CMAGENT2";
 const INTENT_MAGIC: &[u8; 8] = b"CMPEND02";
@@ -24,7 +20,7 @@ const HEADER_V3: u32 = 3;
 const CLOCK_PERSIST_INTERVAL: Time = 60;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FaultPoint { TempWrite, AfterIntent, AfterRename, DirectorySync, RecoveryBeforeRename, RecoveryAfterRename }
+enum FaultPoint { TempWrite, IntentWrite, AfterIntent, AfterRename, DirectorySync, RecoveryBeforeRename, RecoveryAfterRename }
 
 #[cfg(test)]
 thread_local! {
@@ -39,7 +35,7 @@ pub(crate) struct DurableVault {
 }
 
 struct Store {
-    dir: File,
+    dir: Dir,
     _lock: File,
     key: VaultKey,
     salt: [u8; SALT_LEN],
@@ -55,59 +51,14 @@ struct Store {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Publication { NotPublished, Durable, Unknown }
 
-fn cstring(bytes: &[u8]) -> Result<CString, Error> {
-    CString::new(bytes).map_err(|_| Error::InvalidStorage)
+fn directory(path: &Path) -> Result<Dir, Error> {
+    Dir::open_private(path).map_err(|_| Error::InvalidStorage)
 }
 
-fn directory(path: &Path) -> Result<File, Error> {
-    if !path.is_absolute() { return Err(Error::InvalidStorage); }
-    let root = cstring(b"/")?;
-    // SAFETY: a valid NUL-terminated path is passed; ownership of a successful FD is transferred once.
-    let fd = unsafe { libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
-    if fd < 0 { return Err(Error::InvalidStorage); }
-    // SAFETY: open returned an owned live descriptor.
-    let mut dir = unsafe { File::from_raw_fd(fd) };
-    for component in path.components() {
-        match component {
-            Component::RootDir => {},
-            Component::Normal(name) => {
-                let name = cstring(name.as_bytes())?;
-                // SAFETY: dir is live, flags require a directory, and name is NUL terminated.
-                let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-                if fd < 0 { return Err(Error::InvalidStorage); }
-                // SAFETY: openat returned an owned live descriptor.
-                dir = unsafe { File::from_raw_fd(fd) };
-            }
-            _ => return Err(Error::InvalidStorage),
-        }
-    }
-    let m = dir.metadata().map_err(|_| Error::InvalidStorage)?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if m.uid() != uid || m.mode() & 0o7777 != 0o700 { return Err(Error::InvalidStorage); }
-    Ok(dir)
-}
+fn open_file(dir: &Dir, name: &str, open: Open) -> std::io::Result<File> { dir.open_file(name, open) }
 
-fn open_file(dir: &File, name: &str, flags: i32) -> std::io::Result<File> {
-    let name = CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: directory FD and C string are live. Mode is supplied for O_CREAT; no symlinks are followed.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(),
-        flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600 as libc::mode_t) };
-    if fd < 0 { return Err(std::io::Error::last_os_error()); }
-    // SAFETY: openat returned a unique owned descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
-    let m = file.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !m.is_file() || m.uid() != uid || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 {
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    }
-    Ok(file)
-}
-
-fn read_image(dir: &File, name: &str) -> Result<Option<Vec<u8>>, Error> {
-    let file = match open_file(dir, name, libc::O_RDONLY) {
+fn read_image(dir: &Dir, name: &str) -> Result<Option<Vec<u8>>, Error> {
+    let file = match open_file(dir, name, Open::Read) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::InvalidStorage),
@@ -118,36 +69,37 @@ fn read_image(dir: &File, name: &str) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(bytes))
 }
 
-fn pending_exists(dir: &File) -> Result<bool, Error> {
+fn pending_exists(dir: &Dir) -> Result<bool, Error> {
     Ok(gate_exists(dir, PENDING)? || gate_exists(dir, RECOVERY)?)
 }
 
-fn gate_exists(dir: &File, name: &str) -> Result<bool, Error> {
-    let name = cstring(name.as_bytes())?;
+fn gate_exists(dir: &Dir, name: &str) -> Result<bool, Error> {
     // Opening is deliberately not required: malformed/unreadable/symlinked intent must still gate restart.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid output allocation, directory and C string; fstatat initializes stat on success.
-    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
-    if rc == 0 { return Ok(true); }
-    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound { Ok(false) }
-    else { Err(Error::RecoveryRequired) }
+    dir.exists(name).map_err(|_| Error::RecoveryRequired)
 }
 
-fn unlink(dir: &File, name: &str) -> std::io::Result<()> {
-    let name = CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: live directory FD and NUL-terminated relative name, no output pointers.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
-        Err(std::io::Error::last_os_error())
-    } else { Ok(()) }
+fn unlink(dir: &Dir, name: &str) -> std::io::Result<()> { dir.unlink(name) }
+
+fn rename(dir: &Dir, from: &str, to: &str, create_only: bool) -> std::io::Result<()> {
+    dir.rename(from, to, create_only)
 }
 
-fn rename(dir: &File, from: &str, to: &str, create_only: bool) -> std::io::Result<()> {
-    let from = CString::new(from).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let to = CString::new(to).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: both relative names and their common directory FD are valid for the syscall.
-    let rc = unsafe { libc::renameat2(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr(),
-        if create_only { libc::RENAME_NOREPLACE } else { 0 }) };
-    if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+fn write_pair_temp(dir: &Dir, prefix: &str, old: &[u8], next: &[u8], access: Open) -> std::io::Result<String> {
+    let temp = format!("{prefix}-{}.v2", Uuid::new_v4());
+    let written = (|| {
+        let mut file = open_file(dir, &temp, access)?;
+        file.write_all(INTENT_MAGIC)?;
+        file.write_all(&(old.len() as u64).to_be_bytes())?;
+        file.write_all(&(next.len() as u64).to_be_bytes())?;
+        file.write_all(old)?;
+        file.write_all(next)?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = unlink(dir, &temp);
+        return Err(err);
+    }
+    Ok(temp)
 }
 
 fn image_hash(bytes: &[u8]) -> [u8; 32] { Sha256::digest(bytes).into() }
@@ -191,6 +143,10 @@ fn unseal(image: &[u8], mnemonic: &str) -> Result<(Application, VaultKey, [u8; S
     if version != HEADER_V2 && version != HEADER_V3 { return Err(Error::InvalidStorage); }
     let kdf = KdfParams::validated(u32::from_be_bytes(array(&mut reader)?),
         u32::from_be_bytes(array(&mut reader)?), u32::from_be_bytes(array(&mut reader)?)).map_err(|_| Error::InvalidStorage)?;
+    let ceiling = KdfParams::current();
+    if kdf.m_kib > ceiling.m_kib || kdf.t_cost > ceiling.t_cost || kdf.p_cost > ceiling.p_cost {
+        return Err(Error::InvalidStorage);
+    }
     let salt = array::<SALT_LEN>(&mut reader)?;
     let header_len = usize::try_from(reader.position()).map_err(|_| Error::InvalidStorage)?;
     let aad: &[u8] = if version == HEADER_V3 { &image[..header_len] } else { &[] };
@@ -199,22 +155,22 @@ fn unseal(image: &[u8], mnemonic: &str) -> Result<(Application, VaultKey, [u8; S
     let offset = usize::try_from(reader.position()).map_err(|_| Error::InvalidStorage)?;
     if length != (image.len() - offset) as u64 { return Err(Error::InvalidStorage); }
     let key = crypto::derive_key(mnemonic, &salt, &kdf).map_err(|_| Error::InvalidStorage)?;
-    let plaintext = Zeroizing::new(crypto::decrypt(&key, &nonce, &image[offset..], aad).map_err(|_| Error::InvalidStorage)?);
+    let plaintext = crypto::decrypt(&key, &nonce, &image[offset..], aad).map_err(|_| Error::InvalidStorage)?;
     let app = snapshot::decode(&plaintext)?;
     Ok((app, key, salt, kdf))
 }
 
 impl Store {
-    fn acquire(path: &Path) -> Result<(File, File), Error> {
+    fn acquire(path: &Path) -> Result<(Dir, File), Error> {
         let (dir, lock) = Self::acquire_recovery(path)?;
         if pending_exists(&dir)? { return Err(Error::RecoveryRequired); }
         Ok((dir, lock))
     }
 
-    fn acquire_recovery(path: &Path) -> Result<(File, File), Error> {
+    fn acquire_recovery(path: &Path) -> Result<(Dir, File), Error> {
         let dir = directory(path)?;
-        let lock = open_file(&dir, "owner.lock", libc::O_RDWR | libc::O_CREAT).map_err(|_| Error::InvalidStorage)?;
-        lock.try_lock_exclusive().map_err(|e| if e.kind() == std::io::ErrorKind::WouldBlock { Error::InUse } else { Error::InvalidStorage })?;
+        let lock = open_file(&dir, "owner.lock", Open::Lock).map_err(|_| Error::InvalidStorage)?;
+        dir.lock_exclusive(&lock).map_err(|e| if e.kind() == std::io::ErrorKind::WouldBlock { Error::InUse } else { Error::InvalidStorage })?;
         Ok((dir, lock))
     }
 
@@ -241,10 +197,10 @@ impl Store {
             Ok(bytes) => bytes, Err(_) => return Publication::NotPublished,
         };
         let temp = format!("candidate-{}.v2", Uuid::new_v4());
-        // Test-only read-only opening causes a real EBADF write failure, before intent/publication.
-        let access = if self.fault(FaultPoint::TempWrite) { libc::O_RDONLY } else { libc::O_WRONLY };
+        // Test-only read-only opening causes a real write failure, before intent/publication.
+        let access = if self.fault(FaultPoint::TempWrite) { Open::CreateNewReadOnly } else { Open::CreateNew };
         let written = (|| {
-            let mut file = open_file(&self.dir, &temp, access | libc::O_CREAT | libc::O_EXCL)?;
+            let mut file = open_file(&self.dir, &temp, access)?;
             file.write_all(&image)?;
             file.sync_all()
         })();
@@ -253,18 +209,13 @@ impl Store {
             return Publication::NotPublished;
         }
         // Both reconciliation images are encrypted. No plaintext sidecar, request body or key is written.
-        let intent_written = (|| {
-            let mut intent = open_file(&self.dir, PENDING, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-            intent.write_all(INTENT_MAGIC)?;
-            let previous = self.current_image.as_deref().unwrap_or(&[]);
-            intent.write_all(&(previous.len() as u64).to_be_bytes())?;
-            intent.write_all(&(image.len() as u64).to_be_bytes())?;
-            intent.write_all(previous)?;
-            intent.write_all(&image)?;
-            intent.sync_all()?;
-            self.dir.sync_all()
-        })();
-        if intent_written.is_err() {
+        let intent_access = if self.fault(FaultPoint::IntentWrite) { Open::CreateNewReadOnly } else { Open::CreateNew };
+        let previous = self.current_image.as_deref().unwrap_or(&[]);
+        let Ok(intent_temp) = write_pair_temp(&self.dir, "intent", previous, &image, intent_access) else {
+            let _ = unlink(&self.dir, &temp);
+            return Publication::NotPublished;
+        };
+        if rename(&self.dir, &intent_temp, PENDING, true).is_err() || self.dir.sync().is_err() {
             self.blocked = true;
             return Publication::Unknown;
         }
@@ -274,7 +225,7 @@ impl Store {
         }
         if rename(&self.dir, &temp, STATE, self.current_image.is_none()).is_err()
             || self.fault(FaultPoint::AfterRename) || self.fault(FaultPoint::DirectorySync)
-            || self.dir.sync_all().is_err()
+            || self.dir.sync().is_err()
         {
             // A rename error, including EIO, is not assumed to leave the old path unchanged.
             self.blocked = true;
@@ -288,7 +239,7 @@ impl Store {
         self.persisted_frozen = app.clock_frozen;
         // Main image is already confirmed durable. Cleanup failure cannot undo that fact.
         // Freeze this owner for maintenance; a retained intent also gates restart.
-        if unlink(&self.dir, PENDING).is_err() || self.dir.sync_all().is_err() { self.blocked = true; }
+        if unlink(&self.dir, PENDING).is_err() || self.dir.sync().is_err() { self.blocked = true; }
         Publication::Durable
     }
 }
@@ -362,9 +313,38 @@ impl DurableVault {
         self.ready()?;
         let mut candidate = self.app.clone();
         if snapshot::should_compact(&candidate) { snapshot::compact(&mut candidate); }
-        let result = operation(&mut candidate);
-        self.commit(candidate)?;
-        result
+        match operation(&mut candidate) {
+            Ok(value) => {
+                self.commit(candidate)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let next_time = self.app.last_time.max(candidate.last_time);
+                let next_frozen = self.app.clock_frozen | candidate.clock_frozen;
+                if next_time != self.app.last_time || next_frozen != self.app.clock_frozen {
+                    let mut clock_candidate = self.app.clone();
+                    clock_candidate.last_time = next_time;
+                    clock_candidate.clock_frozen = next_frozen;
+                    self.commit(clock_candidate)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Check the monotonic vault clock for session actions, latching `clock_frozen` on rollback past tolerance.
+    pub(crate) fn enforce_session_clock(&mut self, now: Time) -> Result<Time, Error> {
+        self.ready()?;
+        match self.app.effective_time(now) {
+            Ok(effective) => Ok(effective),
+            Err(Error::ClockRecoveryRequired) if !self.app.clock_frozen => {
+                let mut clock_candidate = self.app.clone();
+                clock_candidate.clock_frozen = true;
+                self.commit(clock_candidate)?;
+                Err(Error::ClockRecoveryRequired)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Re-encrypt the sealed image under a new 12-word seed and a fresh salt. Publication is the normal intent gate.
@@ -399,7 +379,7 @@ impl DurableVault {
     pub(crate) fn metadata(&mut self, ctx: &AuthenticatedContext, task: Uuid, record: Uuid, fields: Fields, now: Time) -> Result<MetadataView, Error> {
         self.apply(|app| app.metadata(ctx, task, record, fields, now))
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn read_secret(&mut self, ctx: &AuthenticatedContext, task: Uuid, record: Uuid, fields: Fields, now: Time) -> Result<Disclosure, Error> {
         self.apply(|app| app.read_secret(ctx, task, record, fields, now))
     }
@@ -446,22 +426,22 @@ mod recovery;
 mod backup;
 pub(crate) use backup::BackupSecret;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod workflow_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod recovery_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod reviewed_repairs_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod final_review_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod private_generation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod session_expiry_tests;

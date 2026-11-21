@@ -43,7 +43,7 @@ Delivery receipts use `Accepted`, `Rejected`, `Unknown`, or `HumanRequired`. An 
 
 ## Build
 
-The runtime requires Linux, a Rust toolchain with Cargo, and `/usr/bin/curl` for private HTTPS use.
+The runtime requires a Unix-like operating system, a Rust toolchain with Cargo, and curl at the system's fixed path for private HTTPS use. Linux is the reference system. The unit tests and acceptance scenarios have also been run on macOS. FreeBSD, NetBSD, OpenBSD, DragonFly, illumos, and Android share the same backend and have not been run. On Windows and other systems the program builds, and `serve`, `mcp`, and `admin` exit with `unsupported operating system`. The [runtime reference](docs/agent-native/AGENT-RUNTIME.md#platform-support) lists the curl path and the differences per system.
 
 ```bash
 cargo build --release --locked
@@ -82,7 +82,7 @@ The [harness guide](docs/agent-native/HARNESS-BRIDGE.md) covers provisioning, co
 
 ## Verify
 
-The isolated controller requires Python 3, Bubblewrap, rustup, and OpenSSL. Use a dedicated cache outside the repository. The fetch step downloads locked dependencies; subsequent builds and tests run offline with a synthetic home and private loopback network.
+The isolated controller runs on Linux and requires Python 3, Bubblewrap, rustup, and OpenSSL. On other Unix systems, `cargo test --locked` runs the unit tests. Use a dedicated cache outside the repository. The fetch step downloads locked dependencies; subsequent builds and tests run offline with a synthetic home and private loopback network.
 
 ```bash
 python3 scripts/check-isolated.py --work-dir /absolute/path/to/credman-checks --fetch
@@ -104,6 +104,6 @@ The supervisor, host account, kernel, executable, and configured HTTPS consumer 
 
 The owner stops admitting requests after its configured lifetime. That lifetime is 300 seconds unless `max_lifetime_secs` sets another value from 60 through 86400. An optional `idle_timeout_secs`, in the same range and no longer than the lifetime, stops the owner after that many seconds without an administration or peer request. Reaching either limit exits successfully. An in-flight operation and its bounded reply may finish afterward. Sessions require fresh issuance after disconnect, restart, or token consumption, and a session cannot outlive the owner. There is no installed background service, remote vault API, website signup automation, or upstream credential rotation. Per-worker resource quotas, rollback resistance, and power-loss durability are not established.
 
-Failed `serve`, `mcp`, and `admin` commands print `credman COMMAND: KIND` to stderr. `KIND` is the non-secret error text, for example `credman serve: validated storage recovery required`. Exit codes 10 through 21 distinguish those errors. The [runtime reference](docs/agent-native/AGENT-RUNTIME.md#exit-codes) lists them. The text never includes secret values or configuration contents.
+Failed `serve`, `mcp`, and `admin` commands print `credman COMMAND: KIND` to stderr. `KIND` is the non-secret error text, for example `credman serve: validated storage recovery required`. Exit codes 10 through 22 distinguish those errors. The [runtime reference](docs/agent-native/AGENT-RUNTIME.md#exit-codes) lists them. The text never includes secret values or configuration contents.
 
 See the [security model](SECURITY.md), [threat model](docs/agent-native/THREAT-MODEL.md), and [runtime reference](docs/agent-native/AGENT-RUNTIME.md) for the enforced boundaries and operational details.

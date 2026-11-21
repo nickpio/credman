@@ -2,8 +2,6 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -12,55 +10,46 @@ use zeroize::Zeroizing;
 
 use crate::agent::{AuthenticatedContext, BackupSecret, DurableVault, Error};
 use crate::agent_broker::{close_unlisted, harden, open_fd, read_fd};
+use crate::agent_ipc::strict_json;
+use crate::platform::Descriptor;
 
 pub(crate) struct Options {
     pub(crate) directory: PathBuf,
-    pub(crate) seed_fd: RawFd,
-    pub(crate) identity_fd: RawFd,
+    pub(crate) seed_fd: Descriptor,
+    pub(crate) identity_fd: Descriptor,
     pub(crate) operation: Operation,
 }
 
 pub(crate) enum Operation {
-    Backup { secret_fd: RawFd, passphrase: bool, output_fd: RawFd },
-    Restore { secret_fd: RawFd, passphrase: bool, backup_fd: RawFd },
+    Backup { secret_fd: Descriptor, passphrase: bool, output_fd: Descriptor },
+    Restore { secret_fd: Descriptor, passphrase: bool, backup_fd: Descriptor },
     Recover,
-    Rekey { new_seed_fd: RawFd },
+    Rekey { new_seed_fd: Descriptor },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity { owner: String, principal: String, workspace: String }
 
-fn text(fd: RawFd) -> Result<Zeroizing<String>, Error> {
+fn parse_identity(bytes: &[u8]) -> Result<Identity, Error> {
+    let value = strict_json(bytes).map_err(|_| Error::Invalid)?;
+    let identity: Identity = serde_json::from_value(value).map_err(|_| Error::Invalid)?;
+    if [&identity.owner, &identity.principal, &identity.workspace]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.len() > 2048)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(identity)
+}
+
+fn text(fd: Descriptor) -> Result<Zeroizing<String>, Error> {
     let bytes = read_fd(fd, 4096)?;
     Ok(Zeroizing::new(std::str::from_utf8(&bytes).map_err(|_| Error::Invalid)?.to_owned()))
 }
 
-fn output(fd: RawFd, inputs: &[RawFd]) -> Result<File, Error> {
-    open_fd(fd)?;
-    // SAFETY: the caller transferred this already-validated, unique live descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
-    let m = file.metadata().map_err(|_| Error::Invalid)?;
-    // SAFETY: geteuid has no preconditions, and F_GETFL has no pointer arguments.
-    let uid = unsafe { libc::geteuid() };
-    let access = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if access < 0 || access & libc::O_ACCMODE == libc::O_RDONLY || m.uid() != uid
-        || m.mode() & 0o077 != 0 || m.nlink() > 1 { return Err(Error::Invalid); }
-    if m.is_file() {
-        // A caller opens a new private output. Never truncate or append to an existing payload.
-        if m.len() != 0 || unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_CUR) } != 0 {
-            return Err(Error::Invalid);
-        }
-    } else if !m.file_type().is_fifo() { return Err(Error::Invalid); }
-    for input in inputs {
-        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: metadata is a valid output allocation and the input is live.
-        if unsafe { libc::fstat(*input, metadata.as_mut_ptr()) } < 0 { return Err(Error::Invalid); }
-        // SAFETY: successful fstat initialized metadata.
-        let other = unsafe { metadata.assume_init() };
-        if m.dev() == other.st_dev && m.ino() == other.st_ino { return Err(Error::Invalid); }
-    }
-    Ok(file)
+fn output(fd: Descriptor, inputs: &[Descriptor]) -> Result<File, Error> {
+    crate::platform::output_file(fd, inputs).map_err(|_| Error::Invalid)
 }
 
 fn write_output(mut file: File, bytes: &[u8]) -> Result<(), Error> {
@@ -90,9 +79,7 @@ pub(crate) fn run(options: Options) -> Result<(), Error> {
     // Validate output before reading/closing inputs or changing any vault state.
     let destination = output_fd.map(|fd| output(fd, &inputs)).transpose()?;
     let identity_bytes = read_fd(options.identity_fd, 65536)?;
-    let identity: Identity = serde_json::from_slice(&identity_bytes).map_err(|_| Error::Invalid)?;
-    if [&identity.owner, &identity.principal, &identity.workspace].iter()
-        .any(|s| s.trim().is_empty() || s.len() > 2048) { return Err(Error::Invalid); }
+    let identity = parse_identity(&identity_bytes)?;
     let context = AuthenticatedContext::from_authenticated_admin(identity.owner, identity.principal, identity.workspace);
     let seed = text(options.seed_fd)?;
     match options.operation {
@@ -120,5 +107,32 @@ pub(crate) fn run(options: Options) -> Result<(), Error> {
             let mut owner = DurableVault::open(&options.directory, &seed)?;
             owner.rekey(&context, &new_seed)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_identity_enforces_strict_json_and_field_bounds() {
+        let valid = br#"{"owner":"human","principal":"admin","workspace":"project"}"#;
+        assert!(parse_identity(valid).is_ok());
+
+        for invalid in [
+            br#"{"owner":"human","owner":"other","principal":"admin","workspace":"project"}"#.as_slice(),
+            br#"{"owner":"human","\u006fwner":"other","principal":"admin","workspace":"project"}"#,
+            br#"{"owner":"human","principal":"admin","workspace":"project","extra":true}"#,
+            br#"{"owner":"   ","principal":"admin","workspace":"project"}"#,
+            br#"{"owner":"human","principal":"\t\n","workspace":"project"}"#,
+            br#"{"owner":"human","principal":"admin","workspace":""}"#,
+        ] {
+            assert_eq!(parse_identity(invalid).err(), Some(Error::Invalid));
+        }
+        let oversized = format!(
+            r#"{{"owner":"{}","principal":"admin","workspace":"project"}}"#,
+            "a".repeat(2049)
+        );
+        assert_eq!(parse_identity(oversized.as_bytes()).err(), Some(Error::Invalid));
     }
 }

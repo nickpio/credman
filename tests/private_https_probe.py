@@ -13,10 +13,12 @@ from https_fixture import HTTPSFixture
 
 def fixed_arguments():
     source = Path('/repo/src/agent_https.rs').read_text()
-    launch = source.split('let mut command = Command::new("/usr/bin/curl");', 1)[1]
+    launch = source.split('let mut command = Command::new(platform::CURL);', 1)[1]
     launch = launch.split('.env_clear()', 1)[0]
     arrays = re.findall(r'\.args\(\[(.*?)\]\)', launch, re.S)
     assert len(arrays) == 2, 'Fixed curl argument layout changed'
+    # The discard target is a platform constant in the source. This probe runs on Linux.
+    arrays = [array.replace('platform::NULL_DEVICE', '"/dev/null"') for array in arrays]
     arguments = [json.loads(value) for array in arrays
                  for value in re.findall(r'"(?:[^"\\]|\\.)*"', array)]
     assert arguments[:3] == ['-q', '--config', '-'], 'Private stdin config required'

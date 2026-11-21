@@ -1,6 +1,6 @@
 # Security model
 
-Credman is a user-owned credential vault for agent tasks. A trusted supervisor unlocks the store, binds private channels to principals, and supplies human approval separately. The current Linux runtime is a bounded local owner with authenticated Unix-socket admission and stdio MCP frontends, not a production provider installation.
+Credman is a user-owned credential vault for agent tasks. A trusted supervisor unlocks the store, binds private channels to principals, and supplies human approval separately. The current Unix runtime is a bounded local owner with authenticated Unix-socket admission and stdio MCP frontends, not a production provider installation.
 
 ## Protected assets and trusted components
 
@@ -24,7 +24,7 @@ A store uses an explicit absolute directory, owned by the effective Unix user wi
 
 The agent-store files include `state.v2`, `owner.lock`, and retained publication or recovery evidence such as `pending.v2` and `recovery.v2`. An exclusive advisory lock is held for the complete owner session. Do not replace or delete lock or evidence files to bypass access checks.
 
-Publication uses unique private temporary files, file sync, atomic publication, and directory sync. A definite prepublication failure differs from an ambiguous publication result. Ambiguity freezes access for explicit human recovery instead of reusing stale in-memory authority. A change that only advances the clock high-water by less than 60 seconds stays in memory. `clock_frozen` and every other state change are published immediately. After a restart, rollback detection of that high-water is coarse by up to 60 seconds. The running owner still rejects a clock step behind its in-memory high-water. Filesystem guarantees remain platform-dependent; this is local-filesystem behavior, not a power-loss or network-filesystem proof.
+Publication uses unique private temporary files, file sync, atomic publication, and directory sync. A definite prepublication failure differs from an ambiguous publication result. Ambiguity freezes access for explicit human recovery instead of reusing stale in-memory authority. A change that only advances the clock high-water by less than 60 seconds stays in memory. `clock_frozen` and every other state change are published immediately. After a restart, rollback detection of that high-water is coarse by up to 60 seconds. The running owner still rejects a clock step behind its in-memory high-water. Some process and socket controls are weaker outside Linux; the [threat model](docs/agent-native/THREAT-MODEL.md#differences-between-operating-systems) lists them. Filesystem guarantees remain platform-dependent; this is local-filesystem behavior, not a power-loss or network-filesystem proof.
 
 ## Client attachment and MCP identity
 

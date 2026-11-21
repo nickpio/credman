@@ -1,11 +1,7 @@
 //! Fixed private GET consumer. Only trusted supervisor configuration supplies destinations.
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,6 +9,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::agent::{DeliveryStatus, Error, Field, Fields};
+use crate::platform::{self, Interest, Pollable};
 
 const MAX_CREDENTIAL: usize = 8192;
 // Fits the worst-case escaped URL, CA path, and two maximum-sized credentials
@@ -258,34 +255,15 @@ fn valid_path(path: &str) -> bool {
     true
 }
 
+const CA_BYTES: std::ops::RangeInclusive<u64> = 1..=1_048_576;
+
 fn validate_ca(path: &Path) -> Result<(), Error> {
     let text = path.to_str().ok_or(Error::Invalid)?;
     if !path.is_absolute() || text.len() > 4096 || text.chars().any(char::is_control) {
         return Err(Error::Invalid);
     }
-    // Trust the file and its whole path, not a symlink or a replaceable ancestor.
-    let mut checked = PathBuf::new();
-    let components: Vec<_> = path.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        match component {
-            Component::RootDir => checked.push(Path::new("/")),
-            Component::Normal(name) => checked.push(name),
-            _ => return Err(Error::Invalid),
-        }
-        let metadata = fs::symlink_metadata(&checked).map_err(|_| Error::Invalid)?;
-        // SAFETY: geteuid has no arguments or memory-safety preconditions.
-        let trusted_owner = metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() };
-        if metadata.file_type().is_symlink() || !trusted_owner || metadata.mode() & 0o022 != 0 {
-            return Err(Error::Invalid);
-        }
-        let last = index + 1 == components.len();
-        if (last && (!metadata.is_file() || metadata.len() == 0 || metadata.len() > 1_048_576))
-            || (!last && !metadata.is_dir())
-        {
-            return Err(Error::Invalid);
-        }
-    }
-    Ok(())
+    // Trust the file and its whole path via no-follow handles, not a symlink or replaceable ancestor.
+    platform::trusted_file(path, CA_BYTES).map_err(|_| Error::Invalid)
 }
 
 impl PreparedHttps {
@@ -300,7 +278,7 @@ impl PreparedHttps {
             push_escaped(&mut prefix, path.to_str().ok_or(Error::Invalid)?);
             prefix.push_str("\"\n");
         }
-        let mut command = Command::new("/usr/bin/curl");
+        let mut command = Command::new(platform::CURL);
         command
             // -q must be first, before even --config, to disable every ambient curlrc.
             .args(["-q", "--config", "-"])
@@ -330,7 +308,7 @@ impl PreparedHttps {
                 "--tlsv1.2",
                 "--basic",
                 "--output",
-                "/dev/null",
+                platform::NULL_DEVICE,
                 "--write-out",
                 "%{http_code}",
             ])
@@ -338,35 +316,7 @@ impl PreparedHttps {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: getpid has no arguments or memory-safety preconditions.
-        let owner_pid = unsafe { libc::getpid() };
-        // SAFETY: the child closure only invokes async-signal-safe system calls. Marking all
-        // extra descriptors CLOEXEC also preserves Rust's private exec-error pipe until exec.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                let limit = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_CORE, &limit) < 0
-                    || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
-                    || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0
-                    || libc::getppid() != owner_pid
-                {
-                    return Err(io::Error::from_raw_os_error(libc::EPERM));
-                }
-                Ok(())
-            });
-        }
+        platform::harden_child(&mut command).map_err(|_| Error::InteractionRequired)?;
         let child = command.spawn().map_err(|_| Error::InteractionRequired)?;
         let mut prepared = Self {
             child: Some(child),
@@ -379,19 +329,10 @@ impl PreparedHttps {
         let child = prepared.child.as_mut().ok_or(Error::InteractionRequired)?;
         prepared.input = child.stdin.take();
         prepared.output = child.stdout.take();
-        let input = prepared
-            .input
-            .as_ref()
-            .ok_or(Error::InteractionRequired)?
-            .as_raw_fd();
-        let output = prepared
-            .output
-            .as_ref()
-            .ok_or(Error::InteractionRequired)?
-            .as_raw_fd();
-        for fd in [input, output] {
-            nonblocking_cloexec(fd).map_err(|_| Error::InteractionRequired)?;
-        }
+        let input = prepared.input.as_ref().ok_or(Error::InteractionRequired)?;
+        platform::nonblocking_cloexec(input).map_err(|_| Error::InteractionRequired)?;
+        let output = prepared.output.as_ref().ok_or(Error::InteractionRequired)?;
+        platform::nonblocking_cloexec(output).map_err(|_| Error::InteractionRequired)?;
         Ok(prepared)
     }
 
@@ -458,29 +399,14 @@ impl PreparedHttps {
                 }
             }
             let mut polls = [
-                libc::pollfd {
-                    fd: self.input.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: if eof {
-                        -1
-                    } else {
-                        self.output.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-                    },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
+                Interest::write(self.input.as_ref().map(Pollable::of)),
+                Interest::read(if eof { None } else { self.output.as_ref().map(Pollable::of) }),
             ];
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(25) as i32;
-            // SAFETY: polls is an initialized array of the given length; no other thread uses it.
-            if unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, wait) } < 0
-                && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-            {
+            if platform::wait(&mut polls, wait).is_err_and(|error| error.kind() != io::ErrorKind::Interrupted) {
                 return Ok(DeliveryStatus::Unknown);
             }
         }
@@ -497,20 +423,6 @@ impl Drop for PreparedHttps {
             let _ = child.wait();
         }
     }
-}
-
-fn nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: these fcntl commands only inspect/set flags on this live owned descriptor.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0
-            || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
-            || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 fn transient(error: &io::Error) -> bool {
@@ -712,7 +624,7 @@ fn map_status(success: bool, bytes: &[u8]) -> DeliveryStatus {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1099,5 +1011,112 @@ mod tests {
     fn destination_rejects_unrecognized_configuration() {
         let json = r#"{"id":"fixture","service":"fixture","origin":"https://localhost","path":"/","auth":"bearer","proxy":"http://elsewhere"}"#;
         assert!(serde_json::from_str::<Destination>(json).is_err());
+    }
+
+    #[test]
+    fn ca_validation_walks_nofollow_descriptors_and_rejects_untrusted_paths() {
+        use std::ffi::OsStr;
+        use std::fs;
+        use std::path::Component;
+        use platform::fixture::{set_mode, symlink};
+
+        let temp = platform::fixture::private_directory();
+        let validate_ca_from = |anchor, dirs: &[Component<'_>], name: &OsStr| {
+            platform::trusted_file_from(anchor, dirs, name, CA_BYTES).map_err(|_| Error::Invalid)
+        };
+
+        let open_anchor = || platform::fixture::open_directory(temp.path());
+
+        let sub = temp.path().join("certs");
+        fs::create_dir(&sub).unwrap();
+        set_mode(&sub, 0o700);
+        let valid_ca = sub.join("ca.pem");
+        fs::write(&valid_ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        set_mode(&valid_ca, 0o600);
+        let hardlink_ca = sub.join("ca-link.pem");
+        fs::hard_link(&valid_ca, &hardlink_ca).unwrap();
+
+        let sub_dir = [Component::Normal(OsStr::new("certs"))];
+        assert!(validate_ca_from(open_anchor(), &sub_dir, OsStr::new("ca.pem")).is_ok());
+        assert!(validate_ca_from(open_anchor(), &sub_dir, OsStr::new("ca-link.pem")).is_ok());
+
+        let symlink_file = sub.join("symlink.pem");
+        symlink(&valid_ca, &symlink_file);
+        assert_eq!(
+            validate_ca_from(open_anchor(), &sub_dir, OsStr::new("symlink.pem")),
+            Err(Error::Invalid)
+        );
+
+        let symlink_dir = temp.path().join("certs-link");
+        symlink(&sub, &symlink_dir);
+        assert_eq!(
+            validate_ca_from(
+                open_anchor(),
+                &[Component::Normal(OsStr::new("certs-link"))],
+                OsStr::new("ca.pem"),
+            ),
+            Err(Error::Invalid)
+        );
+
+        let world_writable = sub.join("world.pem");
+        fs::write(&world_writable, b"cert").unwrap();
+        set_mode(&world_writable, 0o646);
+        assert_eq!(
+            validate_ca_from(open_anchor(), &sub_dir, OsStr::new("world.pem")),
+            Err(Error::Invalid)
+        );
+
+        let group_dir = temp.path().join("group-certs");
+        fs::create_dir(&group_dir).unwrap();
+        set_mode(&group_dir, 0o770);
+        let under_group = group_dir.join("ca.pem");
+        fs::write(&under_group, b"cert").unwrap();
+        set_mode(&under_group, 0o600);
+        assert_eq!(
+            validate_ca_from(
+                open_anchor(),
+                &[Component::Normal(OsStr::new("group-certs"))],
+                OsStr::new("ca.pem"),
+            ),
+            Err(Error::Invalid)
+        );
+
+        let empty_ca = sub.join("empty.pem");
+        fs::write(&empty_ca, b"").unwrap();
+        set_mode(&empty_ca, 0o600);
+        assert_eq!(
+            validate_ca_from(open_anchor(), &sub_dir, OsStr::new("empty.pem")),
+            Err(Error::Invalid)
+        );
+
+        let dir_as_ca = sub.join("dir-as-ca");
+        fs::create_dir(&dir_as_ca).unwrap();
+        set_mode(&dir_as_ca, 0o700);
+        assert_eq!(
+            validate_ca_from(open_anchor(), &sub_dir, OsStr::new("dir-as-ca")),
+            Err(Error::Invalid)
+        );
+
+        assert_eq!(
+            validate_ca_from(open_anchor(), &[Component::ParentDir], OsStr::new("ca.pem")),
+            Err(Error::Invalid)
+        );
+
+        let overlong = PathBuf::from(format!("/{}", "a".repeat(4096)));
+        for bad in [
+            Path::new("relative/ca.pem"),
+            Path::new("/"),
+            Path::new("/etc/../etc/ca.pem"),
+            Path::new("/tmp/bad\nca.pem"),
+            Path::new("/tmp/bad\rca.pem"),
+            overlong.as_path(),
+            symlink_file.as_path(),
+            world_writable.as_path(),
+            under_group.as_path(),
+            empty_ca.as_path(),
+            dir_as_ca.as_path(),
+        ] {
+            assert_eq!(validate_ca(bad), Err(Error::Invalid), "{bad:?}");
+        }
     }
 }

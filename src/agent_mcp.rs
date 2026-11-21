@@ -1,7 +1,6 @@
 //! Model-facing credential references and private delivery. No plaintext secret reads.
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -12,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::agent::Error;
 use crate::agent_broker::WorkRequest;
 use crate::agent_ipc::{fits_frame, strict_json, FramedChannel, MAX_FRAME_BYTES};
+use crate::platform::{self, Interest, Pollable};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -168,11 +168,18 @@ fn tools() -> Value {
     ])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollState { Ready, TimedOut }
+
 fn line(reader: &mut BufReader<File>, deadline: Instant) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
     let mut bytes = Zeroizing::new(Vec::new());
     let mut frame_deadline = deadline;
     loop {
-        if reader.buffer().is_empty() { ready(reader.get_ref().as_raw_fd(), libc::POLLIN, frame_deadline)?; }
+        if reader.buffer().is_empty()
+            && ready(Interest::read(Some(Pollable::of(reader.get_ref()))), frame_deadline)? == PollState::TimedOut
+        {
+            return if bytes.is_empty() { Ok(None) } else { Err(Error::Invalid) };
+        }
         let buffer = reader.fill_buf().map_err(|_| Error::Invalid)?;
         if buffer.is_empty() { return if bytes.is_empty() { Ok(None) } else { Err(Error::Invalid) }; }
         if bytes.is_empty() { frame_deadline = deadline.min(Instant::now() + Duration::from_secs(5)); }
@@ -184,15 +191,18 @@ fn line(reader: &mut BufReader<File>, deadline: Instant) -> Result<Option<Zeroiz
         if complete { bytes.pop(); return Ok(Some(bytes)); }
     }
 }
-fn ready(fd: i32, events: i16, deadline: Instant) -> Result<(), Error> {
+fn ready(interest: Interest, deadline: Instant) -> Result<PollState, Error> {
     loop {
-        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(Error::Invalid)?;
-        let mut poll = libc::pollfd { fd, events, revents: 0 };
-        // SAFETY: poll points to one initialized pollfd and the timeout is bounded.
-        let result = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().min(i32::MAX as u128) as i32) };
-        if result > 0 { return Ok(()); }
-        if result < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; }
-        return Err(Error::Invalid);
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Ok(PollState::TimedOut);
+        };
+        let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match platform::wait(&mut [interest], timeout) {
+            Ok(0) => continue,
+            Ok(_) => return Ok(PollState::Ready),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Error::Invalid),
+        }
     }
 }
 fn output(response: Value) -> Result<(), Error> {
@@ -204,25 +214,27 @@ fn output(response: Value) -> Result<(), Error> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut offset = 0;
     while offset < bytes.len() {
-        ready(1, libc::POLLOUT, deadline)?;
-        // SAFETY: the remaining slice is live for the duration of write. stdout is nonblocking.
-        let count = unsafe { libc::write(1, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
-        if count > 0 { offset += count as usize; }
-        else if count == 0 || !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) { return Err(Error::Invalid); }
+        if ready(Interest::write(Some(Pollable::stdout())), deadline)? == PollState::TimedOut { return Err(Error::Invalid); }
+        // stdout is nonblocking. A short or refused write is retried until the deadline.
+        match platform::write_stdout(&bytes[offset..]) {
+            Ok(0) => return Err(Error::Invalid),
+            Ok(count) => offset += count,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => {}
+            Err(_) => return Err(Error::Invalid),
+        }
     }
     Ok(())
 }
 pub(crate) fn run(path: &Path) -> Result<(), Error> {
     crate::agent_broker::harden()?;
     crate::agent_broker::close_unlisted(&std::collections::BTreeSet::new())?;
-    // SAFETY: fcntl has no pointer arguments. Nonblocking writes enforce the stdout deadline.
-    let flags = unsafe { libc::fcntl(1, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(1, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 { return Err(Error::Invalid); }
+    // Nonblocking writes enforce the stdout deadline.
+    platform::stdout_nonblocking().map_err(|_| Error::Invalid)?;
     let now_ts = chrono::Utc::now().timestamp();
     let (mut channel, expires_at) = crate::agent_bridge::connect(path, now_ts)?;
     let mut state = State::Initialize;
-    // SAFETY: this command exclusively owns its stdin and never uses the stdio singleton.
-    let mut input = BufReader::new(unsafe { File::from_raw_fd(0) });
+    // This command exclusively owns its stdin and never uses the stdio singleton.
+    let mut input = BufReader::new(platform::stdin_file());
     // The session file's expiry is the frontend deadline. connect already rejected an unbounded value.
     let deadline = Instant::now() + crate::agent_bridge::frontend_deadline(expires_at, chrono::Utc::now().timestamp())?;
     while let Some(bytes) = line(&mut input, deadline)? {
@@ -234,7 +246,7 @@ pub(crate) fn run(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]
@@ -265,7 +277,7 @@ mod tests {
     }
     #[test]
     fn initialize_negotiates_only_implemented_versions_and_notifications_have_no_reply() {
-        let (stream, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (stream, _other) = platform::fixture::stream_pair();
         let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         for (requested, expected) in [("2024-11-05", "2024-11-05"), ("2099-01-01", "2025-11-25")] {
             let mut state = State::Initialize;
@@ -280,7 +292,7 @@ mod tests {
     }
     #[test]
     fn sdk_metadata_and_null_cursor_preserve_the_workload_boundary() {
-        let (stream, other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (stream, other) = platform::fixture::stream_pair();
         let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         let mut broker = FramedChannel::new(other, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         let mut state = State::Initialize;
@@ -331,7 +343,7 @@ mod tests {
         let mut expected_request = args.clone();
         expected_request["op"] = json!("generate");
         for scenario in ["disconnected", "committed_reply_lost", "owner_denied"] {
-            let (stream, other) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (stream, other) = platform::fixture::stream_pair();
             let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
             let owner = if scenario == "disconnected" {
                 drop(other);
@@ -377,7 +389,7 @@ mod tests {
     }
     #[test]
     fn request_ids_and_envelopes_are_strict_without_input_echo() {
-        let (stream, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (stream, _other) = platform::fixture::stream_pair();
         let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         let mut state = State::Ready;
         for id in [Value::Null, json!(false), json!(1.5), json!([]), json!({"private":"marker"})] {
@@ -386,5 +398,46 @@ mod tests {
         }
         let response = dispatch(json!({"jsonrpc":"2.0","id":1,"method":"ping","principal":"marker"}), &mut state, &mut channel).unwrap();
         assert_eq!(response, error(Value::Null, -32600, "Invalid Request"));
+    }
+    fn pipe() -> (File, File) { platform::fixture::pipe() }
+    #[test]
+    fn ready_and_line_handle_submillisecond_expiry_clean_idle_exit_and_stalled_frames() {
+        use std::io::Write;
+
+        let (read_end, mut write_end) = pipe();
+        assert_eq!(
+            ready(Interest::read(Some(Pollable::of(&read_end))), Instant::now()),
+            Ok(PollState::TimedOut)
+        );
+        assert_eq!(
+            ready(Interest::read(Some(Pollable::of(&read_end))), Instant::now() + Duration::from_micros(200),
+            ),
+            Ok(PollState::TimedOut)
+        );
+        write_end.write_all(b"{\"jsonrpc\":\"2.0\"}\n").unwrap();
+        assert_eq!(
+            ready(Interest::read(Some(Pollable::of(&read_end))), Instant::now() + Duration::from_millis(50),
+            ),
+            Ok(PollState::Ready)
+        );
+        let mut reader = BufReader::new(read_end);
+        let complete = line(&mut reader, Instant::now() + Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.as_slice(), b"{\"jsonrpc\":\"2.0\"}");
+        assert_eq!(
+            line(&mut reader, Instant::now() + Duration::from_millis(20)),
+            Ok(None)
+        );
+        drop(write_end);
+
+        let (read_end, mut write_end) = pipe();
+        write_end.write_all(b"{\"jsonrpc\":\"2.0\"").unwrap();
+        let mut reader = BufReader::new(read_end);
+        assert_eq!(
+            line(&mut reader, Instant::now() + Duration::from_millis(20)),
+            Err(Error::Invalid)
+        );
+        drop(write_end);
     }
 }

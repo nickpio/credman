@@ -1,6 +1,6 @@
 # Threat model
 
-Credman protects user-owned credentials while supervised agents share scoped access and use approved HTTPS consumers. This model covers the Linux owner, Unix-socket sessions, MCP frontends, encrypted storage, and private human administration.
+Credman protects user-owned credentials while supervised agents share scoped access and use approved HTTPS consumers. This model covers the Unix owner, Unix-socket sessions, MCP frontends, encrypted storage, and private human administration.
 
 ## Assets
 
@@ -37,6 +37,25 @@ Records and access-control state are persisted together inside authenticated enc
 Private use rechecks task, grant, and attached-session expiry immediately before the delivery callback, after durable intent publication. Revocation orders subsequent access through the single owner. It cannot recall values already delivered or undo an external action.
 
 An explicit human `SecretRead` is disclosure. The authorized recipient can copy the value. Audit entries record the acting principal and time, exclude credential content, and are bounded rather than tamper-evident against host administrators.
+
+## Differences between operating systems
+
+The policy, storage format, and protocol are the same on every supported system. These operating-system controls differ. A control the system offers must succeed or the command fails.
+
+| Control | Linux, Android | macOS | FreeBSD | Other BSDs, illumos |
+|---------|----------------|-------|---------|---------------------|
+| Peer user check on sockets | `SO_PEERCRED` | `getpeereid` | `getpeereid` | `getpeereid`, or `getpeerucred` on illumos |
+| Owner and frontend process | No new privileges, not dumpable | No core dump, debugger attach denied | No core dump, tracing disabled | No core dump |
+| curl child | Descriptors closed on exec, no core dump, no new privileges, killed with its parent | Descriptors closed on exec, no core dump | As macOS, and killed with its parent | As macOS |
+| Bridge socket address | Resolved through the verified directory descriptor | Path, then verified | Path, then verified | Path, then verified |
+| Create-only publication | Atomic no-replace rename | Atomic no-replace rename | Existence check, then rename | Existence check, then rename |
+
+Consequences outside Linux:
+
+- **Socket path.** The bridge socket is bound and connected by path. A bind is accepted only if the socket then appears in the verified private directory. A frontend still requires the peer to run as its own user. Someone able to replace a directory above the socket could point a frontend at another socket of the same user, which would then receive that session's one-use token. Keep every directory above the socket owned by root or the vault user.
+- **Parent death.** Without a parent-death signal, curl keeps running if the owner is killed during a handoff. It acts on the configuration it has received, which may be incomplete. The owner records such an attempt as unresolved and requires recovery.
+- **Create-only rename.** The existence check and the rename are separate steps. The exclusive owner lock and the private directory keep other vault processes out. A same-user process that ignores the lock could race it, and such a process is already trusted.
+- **Unknown Unix systems.** A system with no known peer-credential call refuses every bridge connection.
 
 ## Validation requirements
 

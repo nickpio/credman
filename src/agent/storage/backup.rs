@@ -99,7 +99,7 @@ fn decrypt_backup(bytes: &[u8], secret: BackupSecret<'_>) -> Result<Application,
     if length != (bytes.len() - offset) as u64 { return Err(Error::InvalidStorage); }
     let key = secret.derive(&salt, &kdf)?;
     let aad: &[u8] = if version == 3 { &bytes[..prefix_len] } else { &[] };
-    let plaintext = Zeroizing::new(crypto::decrypt(&key, &nonce, &bytes[offset..], aad).map_err(|_| Error::InvalidStorage)?);
+    let plaintext = crypto::decrypt(&key, &nonce, &bytes[offset..], aad).map_err(|_| Error::InvalidStorage)?;
     if plaintext.len() < prefix_len || plaintext[..prefix_len] != bytes[..prefix_len] { return Err(Error::InvalidStorage); }
     snapshot::decode(&plaintext[prefix_len..])
 }
@@ -122,5 +122,5 @@ impl DurableVault {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

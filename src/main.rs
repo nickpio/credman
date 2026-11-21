@@ -7,6 +7,7 @@ mod agent_https;
 mod agent_ipc;
 mod cli;
 mod crypto;
+mod platform;
 
 fn main() {
     if let Err(failure) = cli::run() {

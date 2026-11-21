@@ -5,7 +5,6 @@ use crate::agent_bridge::Sessions;
 use crate::agent_ipc::FramedChannel;
 use serde_json::json;
 use std::cell::Cell;
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 fn attach(sessions: &mut Sessions, task: Uuid, now: Time, expiry: Time)
@@ -13,7 +12,7 @@ fn attach(sessions: &mut Sessions, task: Uuid, now: Time, expiry: Time)
     let issued = sessions.issue("b".into(), vec![task], expiry, now, |_, _| Ok(()))
         .expect("session issuance must succeed");
     let token = issued["session"]["token"].as_str().expect("issued token missing");
-    let (server, client) = UnixStream::pair().expect("private attachment pair unavailable");
+    let (server, client) = crate::platform::fixture::stream_pair();
     let mut client = FramedChannel::new(client, Duration::from_secs(2), Duration::from_secs(2))
         .expect("attachment framing unavailable");
     client.send(&json!({"op":"attach", "token":token})).expect("attachment request failed");

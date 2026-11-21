@@ -1,12 +1,7 @@
 //! Private, bounded admission. A session UUID identifies a revocable attachment, not authority.
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rand::{rngs::OsRng, RngCore};
@@ -18,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::{AuthenticatedContext, Error};
 use crate::agent_ipc::{strict_json, FramedChannel};
+use crate::platform::{self, Dir, Open, Stream};
 
 pub(crate) const CAPACITY: usize = 32;
 const MAX_TASKS: usize = 64;
@@ -95,12 +91,13 @@ impl Sessions {
         Ok((*id, AuthenticatedContext::from_authenticated_session(
             self.owner.clone(), session.principal.clone(), self.workspace.clone(), session.expires_at)))
     }
-    pub(crate) fn admit(&mut self, stream: UnixStream, now: i64) -> Result<(Uuid, AuthenticatedContext, FramedChannel), Error> {
-        check_uid(&stream)?;
-        let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1))
-            .map_err(|_| Error::Denied)?;
-        let result = channel.receive().map_err(|_| Error::Denied).and_then(|value| {
-            let attach: Attach = serde_json::from_value(value).map_err(|_| Error::Denied)?;
+    pub(crate) fn complete_admit(
+        &mut self,
+        mut channel: FramedChannel,
+        value: Value,
+        now: i64,
+    ) -> Result<(Uuid, AuthenticatedContext, FramedChannel), Error> {
+        let result = serde_json::from_value::<Attach>(value).map_err(|_| Error::Denied).and_then(|attach| {
             if attach.op != "attach" { return Err(Error::Denied); }
             self.attach(&attach.token, now.max(chrono::Utc::now().timestamp()))
         });
@@ -109,8 +106,19 @@ impl Sessions {
                 if channel.send(&json!({"ok":true})).is_err() { self.revoke(id); return Err(Error::Denied); }
                 Ok((id, context, channel))
             }
-            Err(error) => { let _ = channel.send(&json!({"ok":false,"error":"access denied"})); Err(error) }
+            Err(error) => {
+                let _ = channel.send(&json!({"ok":false,"error":"access denied"}));
+                Err(error)
+            }
         }
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn admit(&mut self, stream: Stream, now: i64) -> Result<(Uuid, AuthenticatedContext, FramedChannel), Error> {
+        check_uid(&stream)?;
+        let mut channel = FramedChannel::new(stream, Duration::from_secs(1), Duration::from_secs(1))
+            .map_err(|_| Error::Denied)?;
+        let value = channel.receive().map_err(|_| Error::Denied)?;
+        self.complete_admit(channel, value, now)
     }
 }
 #[derive(Deserialize)]
@@ -120,83 +128,16 @@ fn secret<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Zeroizing<Stri
     String::deserialize(decoder).map(Zeroizing::new)
 }
 
-pub(crate) fn check_uid(stream: &UnixStream) -> Result<(), Error> {
-    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: cred and size are valid output allocations for SO_PEERCRED.
-    if unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
-        cred.as_mut_ptr().cast(), &mut size) } < 0 { return Err(Error::Denied); }
-    // SAFETY: successful SO_PEERCRED initialized cred; geteuid has no preconditions.
-    if size as usize != std::mem::size_of::<libc::ucred>() || unsafe { cred.assume_init().uid != libc::geteuid() } {
-        return Err(Error::Denied);
-    }
-    Ok(())
+/// The peer must run as this process's effective user. Systems without a peer-credential call refuse.
+pub(crate) fn check_uid(stream: &Stream) -> Result<(), Error> {
+    if platform::peer_is_owner(stream) { Ok(()) } else { Err(Error::Denied) }
 }
 
-// Walk every directory through nofollow descriptors. Only the immediate parent must be private.
-fn parent(path: &Path) -> Result<(File, CString), Error> {
-    if !path.is_absolute() || path.to_str().is_none() { return Err(Error::Invalid); }
-    let parts: Vec<_> = path.components().collect();
-    let name = match parts.last() { Some(Component::Normal(name)) => CString::new(name.as_encoded_bytes()).map_err(|_| Error::Invalid)?, _ => return Err(Error::Invalid) };
-    let mut directory = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/").map_err(|_| Error::Invalid)?;
-    for part in &parts[1..parts.len()-1] {
-        let Component::Normal(part) = part else { return Err(Error::Invalid); };
-        let part = CString::new(part.as_encoded_bytes()).map_err(|_| Error::Invalid)?;
-        // SAFETY: the directory and NUL-terminated component remain live; openat returns a new descriptor.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), part.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 { return Err(Error::Invalid); }
-        // SAFETY: fd is a fresh owned descriptor from openat.
-        directory = unsafe { File::from_raw_fd(fd) };
-    }
-    let metadata = directory.metadata().map_err(|_| Error::Invalid)?;
-    // SAFETY: geteuid has no preconditions.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 { return Err(Error::Invalid); }
-    Ok((directory, name))
-}
-fn anchored(directory: &File, name: &CString) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}/{}", directory.as_raw_fd(), name.to_string_lossy()))
-}
-fn stat_at(directory: &File, name: &CString) -> Result<libc::stat, Error> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: stat is a valid output and the directory/name remain live.
-    if unsafe { libc::fstatat(directory.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } < 0 { return Err(Error::Invalid); }
-    // SAFETY: successful fstatat initialized stat.
-    Ok(unsafe { stat.assume_init() })
-}
-pub(crate) struct Listener {
-    pub(crate) socket: UnixListener,
-    directory: File,
-    name: CString,
-    identity: (u64, u64),
-}
+/// Every directory is walked without following symlinks. Only the immediate parent must be private.
+pub(crate) struct Listener { pub(crate) socket: platform::Listener }
 impl Listener {
     pub(crate) fn bind(path: &Path) -> Result<Self, Error> {
-        let (directory, name) = parent(path)?;
-        // bind is exclusive and never removes an existing path, including dangling symlinks.
-        // SAFETY: umask changes this single-threaded process only and has no pointer arguments.
-        let mask = unsafe { libc::umask(0o177) };
-        let bound = UnixListener::bind(anchored(&directory, &name));
-        unsafe { libc::umask(mask); }
-        let socket = bound.map_err(|_| Error::Invalid)?;
-        let stat = stat_at(&directory, &name)?;
-        let listener = Self { socket, directory, name, identity: (stat.st_dev, stat.st_ino) };
-        if stat.st_mode & 0o7777 != 0o600 { return Err(Error::Invalid); }
-        // SAFETY: listen changes the backlog of this owned socket, without pointer arguments.
-        if unsafe { libc::listen(listener.socket.as_raw_fd(), CAPACITY as i32) } < 0 { return Err(Error::Invalid); }
-        listener.socket.set_nonblocking(true).map_err(|_| Error::Invalid)?;
-        crate::agent_broker::open_fd(listener.socket.as_raw_fd())?;
-        Ok(listener)
-    }
-}
-impl Drop for Listener {
-    fn drop(&mut self) {
-        if let Ok(stat) = stat_at(&self.directory, &self.name) {
-            if (stat.st_dev, stat.st_ino) == self.identity && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK {
-                // SAFETY: unlinkat is scoped to our retained parent and verified socket inode. No directories are removed.
-                unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0); }
-            }
-        }
+        platform::Listener::bind(path, CAPACITY).map(|socket| Self { socket }).map_err(|_| Error::Invalid)
     }
 }
 
@@ -212,16 +153,10 @@ pub(crate) fn frontend_deadline(expires_at: i64, now: i64) -> Result<Duration, E
 }
 
 pub(crate) fn connect(path: &Path, now: i64) -> Result<(FramedChannel, i64), Error> {
-    let (directory, name) = parent(path)?;
-    // O_NONBLOCK prevents a malicious FIFO from blocking before the regular-file check.
-    // SAFETY: directory/name remain live; openat returns a fresh descriptor.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
-    if fd < 0 { return Err(Error::Invalid); }
-    // SAFETY: fd is a fresh owned descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
-    let stat = file.metadata().map_err(|_| Error::Invalid)?;
-    if !stat.is_file() || stat.mode() & 0o7777 != 0o600 || stat.nlink() != 1
-        || stat.uid() != unsafe { libc::geteuid() } || stat.len() > 4096 { return Err(Error::Invalid); }
+    let (directory, name) = Dir::open_parent(path).map_err(|_| Error::Invalid)?;
+    // The open is nonblocking and no-follow, and accepts only a private regular single-link file.
+    let file = directory.open_file(&name, Open::Read).map_err(|_| Error::Invalid)?;
+    if file.metadata().map_err(|_| Error::Invalid)?.len() > 4096 { return Err(Error::Invalid); }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(4097).read_to_end(&mut bytes).map_err(|_| Error::Invalid)?;
     if bytes.len() > 4096 { return Err(Error::Invalid); }
@@ -229,38 +164,14 @@ pub(crate) fn connect(path: &Path, now: i64) -> Result<(FramedChannel, i64), Err
         .map_err(|_| Error::Invalid)?;
     if session.id.is_nil() { return Err(Error::Denied); }
     frontend_deadline(session.expires_at, now)?;
-    let (directory, name) = parent(&session.socket)?;
-    let stat = stat_at(&directory, &name)?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || stat.st_mode & 0o7777 != 0o600
-        || stat.st_uid != unsafe { libc::geteuid() } { return Err(Error::Denied); }
-    let stream = connect_bounded(&anchored(&directory, &name))?;
+    let (directory, name) = Dir::open_parent(&session.socket).map_err(|_| Error::Invalid)?;
+    if !directory.private_socket(&name).map_err(|_| Error::Invalid)? { return Err(Error::Denied); }
+    let stream = directory.connect(&session.socket, &name, Duration::from_secs(1)).map_err(|_| Error::Denied)?;
     check_uid(&stream)?;
     let mut channel = FramedChannel::new(stream, Duration::from_secs(5), Duration::from_secs(5)).map_err(|_| Error::Denied)?;
     channel.send(&json!({"op":"attach","token":session.token.as_str()})).map_err(|_| Error::Denied)?;
     if channel.receive().map_err(|_| Error::Denied)? != json!({"ok":true}) { return Err(Error::Denied); }
     Ok((channel, session.expires_at))
-}
-fn connect_bounded(path: &Path) -> Result<UnixStream, Error> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    // SAFETY: zero is a valid sockaddr_un representation before filling the family and path.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= address.sun_path.len() { return Err(Error::Invalid); }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (target, source) in address.sun_path.iter_mut().zip(bytes) { *target = *source as libc::c_char; }
-    // SAFETY: socket has no pointer parameters and returns a fresh descriptor.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
-    if fd < 0 { return Err(Error::Denied); }
-    // SAFETY: fd is a fresh AF_UNIX stream descriptor.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    // SAFETY: address is a valid initialized sockaddr_un of the supplied size.
-    let result = unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), std::mem::size_of_val(&address) as libc::socklen_t) };
-    if result < 0 {
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) { return Err(Error::Denied); }
-        let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-        // SAFETY: poll is an initialized single-element allocation.
-        if unsafe { libc::poll(&mut poll, 1, 1000) } <= 0 || stream.take_error().map_err(|_| Error::Denied)?.is_some() { return Err(Error::Denied); }
-    }
-    Ok(stream)
 }
 
 #[cfg(test)]

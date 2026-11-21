@@ -32,6 +32,7 @@ fn exit_code(error: Error) -> i32 {
         Error::RecoveryRequired => 19,
         Error::InvalidStorage => 20,
         Error::InUse => 21,
+        Error::Unsupported => 22,
     }
 }
 
@@ -46,7 +47,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Serve trusted preconnected supervisor channels (Linux)
+    /// Serve trusted preconnected supervisor channels
     Serve {
         #[arg(long)]
         directory: PathBuf,
@@ -186,6 +187,7 @@ mod tests {
             (Error::RecoveryRequired, 19, "validated storage recovery required"),
             (Error::InvalidStorage, 20, "invalid encrypted agent vault"),
             (Error::InUse, 21, "agent vault is in use"),
+            (Error::Unsupported, 22, "unsupported operating system"),
         ];
         let mut codes = BTreeSet::new();
         for (error, code, text) in samples {

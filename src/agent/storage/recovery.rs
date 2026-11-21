@@ -2,8 +2,8 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn read_gate(dir: &File, name: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    let file = open_file(dir, name, libc::O_RDONLY).map_err(|_| Error::RecoveryRequired)?;
+fn read_gate(dir: &Dir, name: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let file = open_file(dir, name, Open::Read).map_err(|_| Error::RecoveryRequired)?;
     let limit = MAX_IMAGE.checked_mul(2).and_then(|n| n.checked_add(24)).ok_or(Error::RecoveryRequired)?;
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::RecoveryRequired)?;
@@ -142,7 +142,7 @@ fn safe_initial_publication(app: &Application) -> bool {
         && app.deliveries.values().all(|attempt| attempt.status.is_some()))
 }
 
-fn absent_initial_image(dir: &File, mnemonic: &str) -> Result<Vec<u8>, Error> {
+fn absent_initial_image(dir: &Dir, mnemonic: &str) -> Result<Vec<u8>, Error> {
     let (previous, candidate) = read_gate(dir, PENDING)?;
     if !previous.is_empty() { return Err(Error::RecoveryRequired); }
     let (app, _, _, _) = unseal(&candidate, mnemonic).map_err(|_| Error::RecoveryRequired)?;
@@ -150,7 +150,7 @@ fn absent_initial_image(dir: &File, mnemonic: &str) -> Result<Vec<u8>, Error> {
     Ok(candidate)
 }
 
-fn validate_pending(dir: &File, mnemonic: &str, visible: &[u8]) -> Result<(), Error> {
+fn validate_pending(dir: &Dir, mnemonic: &str, visible: &[u8]) -> Result<(), Error> {
     let (old, next) = read_gate(dir, PENDING)?;
     let (candidate, _, salt, kdf) = unseal(&next, mnemonic).map_err(|_| Error::RecoveryRequired)?;
     if old.is_empty() {
@@ -176,7 +176,7 @@ fn validate_pending(dir: &File, mnemonic: &str, visible: &[u8]) -> Result<(), Er
 }
 
 /// Install a re-keyed image when the visible file still decrypts only with the previous seed.
-fn adopt_rekeyed(dir: &File, mnemonic: &str, admin: &AuthenticatedContext, visible: &[u8]) -> Result<(), Error> {
+fn adopt_rekeyed(dir: &Dir, mnemonic: &str, admin: &AuthenticatedContext, visible: &[u8]) -> Result<(), Error> {
     if !gate_exists(dir, PENDING)? { return Err(Error::RecoveryRequired); }
     let (old, next) = read_gate(dir, PENDING)?;
     if visible != old.as_slice() && visible != next.as_slice() { return Err(Error::RecoveryRequired); }
@@ -186,21 +186,27 @@ fn adopt_rekeyed(dir: &File, mnemonic: &str, admin: &AuthenticatedContext, visib
     if app.predecessor != Some(hash) { return Err(Error::RecoveryRequired); }
     if visible == next.as_slice() { return Ok(()); }
     let temp = format!("rekey-adopt-{}.v2", Uuid::new_v4());
-    let mut file = open_file(dir, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).map_err(|_| Error::RecoveryRequired)?;
-    file.write_all(&next).and_then(|()| file.sync_all()).map_err(|_| Error::RecoveryRequired)?;
+    let written = (|| {
+        let mut file = open_file(dir, &temp, Open::CreateNew)?;
+        file.write_all(&next)?;
+        file.sync_all()
+    })();
+    if written.is_err() {
+        let _ = unlink(dir, &temp);
+        return Err(Error::RecoveryRequired);
+    }
     rename(dir, &temp, STATE, false).map_err(|_| Error::RecoveryRequired)?;
-    dir.sync_all().map_err(|_| Error::RecoveryRequired)
+    dir.sync().map_err(|_| Error::RecoveryRequired)
 }
 
-fn write_pair(dir: &File, target: &str, old: &[u8], next: &[u8]) -> Result<(), Error> {
-    let temp = format!("recovery-plan-{}.v2", Uuid::new_v4());
-    let mut file = open_file(dir, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).map_err(|_| Error::RecoveryRequired)?;
-    file.write_all(INTENT_MAGIC).and_then(|()| file.write_all(&(old.len() as u64).to_be_bytes()))
-        .and_then(|()| file.write_all(&(next.len() as u64).to_be_bytes()))
-        .and_then(|()| file.write_all(old)).and_then(|()| file.write_all(next))
-        .and_then(|()| file.sync_all()).map_err(|_| Error::RecoveryRequired)?;
-    rename(dir, &temp, target, true).map_err(|_| Error::RecoveryRequired)?;
-    dir.sync_all().map_err(|_| Error::RecoveryRequired)
+fn write_pair(dir: &Dir, target: &str, old: &[u8], next: &[u8]) -> Result<(), Error> {
+    let temp = write_pair_temp(dir, "recovery-plan", old, next, Open::CreateNew)
+        .map_err(|_| Error::RecoveryRequired)?;
+    if rename(dir, &temp, target, true).is_err() {
+        let _ = unlink(dir, &temp);
+        return Err(Error::RecoveryRequired);
+    }
+    dir.sync().map_err(|_| Error::RecoveryRequired)
 }
 
 impl DurableVault {
@@ -254,15 +260,22 @@ pub(super) fn recover_at(path: &Path, mnemonic: &str, admin: &AuthenticatedConte
         write_pair(&dir, RECOVERY, &visible, &image)?;
     }
     let temp = format!("recovered-{}.v2", Uuid::new_v4());
-    let mut file = open_file(&dir, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).map_err(|_| Error::RecoveryRequired)?;
-    file.write_all(&image).and_then(|()| file.sync_all()).map_err(|_| Error::RecoveryRequired)?;
+    let written = (|| {
+        let mut file = open_file(&dir, &temp, Open::CreateNew)?;
+        file.write_all(&image)?;
+        file.sync_all()
+    })();
+    if written.is_err() {
+        let _ = unlink(&dir, &temp);
+        return Err(Error::RecoveryRequired);
+    }
     if fault == Some(FaultPoint::RecoveryBeforeRename) { return Err(Error::RecoveryRequired); }
     rename(&dir, &temp, STATE, missing_state).map_err(|_| Error::RecoveryRequired)?;
     if fault == Some(FaultPoint::RecoveryAfterRename) { return Err(Error::RecoveryRequired); }
-    dir.sync_all().map_err(|_| Error::RecoveryRequired)?;
-    if has_pending { unlink(&dir, PENDING).map_err(|_| Error::RecoveryRequired)?; dir.sync_all().map_err(|_| Error::RecoveryRequired)?; }
+    dir.sync().map_err(|_| Error::RecoveryRequired)?;
+    if has_pending { unlink(&dir, PENDING).map_err(|_| Error::RecoveryRequired)?; dir.sync().map_err(|_| Error::RecoveryRequired)?; }
     unlink(&dir, RECOVERY).map_err(|_| Error::RecoveryRequired)?;
-    dir.sync_all().map_err(|_| Error::RecoveryRequired)?;
+    dir.sync().map_err(|_| Error::RecoveryRequired)?;
     let persisted_last_time = app.last_time;
     let persisted_frozen = app.clock_frozen;
     Ok(DurableVault { app, frozen: false, store: Store { dir, _lock: lock, key, salt, kdf,

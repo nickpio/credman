@@ -1,6 +1,30 @@
 # Runtime reference
 
-Credman runs on Linux as one durable vault owner with authenticated Unix-socket admission and MCP stdio frontends. A trusted supervisor supplies the unlock material, configuration, and private human administration channel.
+Credman runs on Unix-like systems as one durable vault owner with authenticated Unix-socket admission and MCP stdio frontends. A trusted supervisor supplies the unlock material, configuration, and private human administration channel.
+
+## Platform support
+
+One backend serves every Unix-like system. Windows and other systems have no backend: the program builds, and each command exits 22 before it reads a seed or opens storage.
+
+| System | curl path | Status |
+|--------|-----------|--------|
+| Linux | `/usr/bin/curl` | Reference system. The isolated checks in the README target it |
+| macOS | `/usr/bin/curl` | Unit tests and the acceptance scenarios have been run |
+| FreeBSD | `/usr/local/bin/curl` | Compiles. Not run. curl path unverified |
+| NetBSD | `/usr/pkg/bin/curl` | Compiles. Not run. curl path unverified |
+| illumos | `/usr/bin/curl` | Compiles. Not run. curl path unverified |
+| Android | `/system/bin/curl` | Compiles. Not run. curl path unverified |
+| OpenBSD, DragonFly | `/usr/local/bin/curl` | Not compiled or run. curl path unverified |
+| Solaris | `/usr/bin/curl` | Not compiled or run. curl path unverified |
+| Windows, others | none | Compiles. Commands exit 22 |
+
+The curl path is fixed per system and is never looked up through `PATH`. If curl is not at that path, private HTTPS use fails with `private delivery unavailable`.
+
+Every path the runtime checks is walked without following symlinks. On macOS, `/tmp`, `/var`, and `/etc` are symlinks, so use `/private/tmp`, `/private/var`, and `/private/etc`. A CA file must also sit under directories that are not group or world writable, which excludes `/private/tmp`.
+
+Outside Linux, the full `--bridge-socket` path must fit a Unix socket address, about 104 bytes on macOS and the BSDs. Linux addresses the socket through its directory descriptor, so only the file name counts there.
+
+Process hardening and socket anchoring differ by system. The [threat model](THREAT-MODEL.md#differences-between-operating-systems) lists what each system enforces.
 
 ## Commands and bootstrap
 
@@ -50,7 +74,7 @@ Administration uses a connected private Unix socket, separate from agent connect
 | `revoke_session` | `session` | Invalidate attachment or active session authority |
 | `import_secret` | `task`, `request`, `kind`, `values` | Import credentials under an approved task |
 | `read_secret` | `task`, `record`, `fields` | Return authorized values with `permission: secret.read` |
-| `mutate` | `task`, `request`, `mutation` | Apply a scoped mutation; human `Share` may include `SecretRead` |
+| `mutate` | `task`, `request`, `mutation` | Apply a scoped mutation; human `Share` may include `SecretRead` and human `Patch` may update secret fields |
 | `audit` | Optional `offset` | Return up to 100 safe events, plus `total` and `has_more` |
 | `list_tasks` | Optional `offset` | Return up to 100 task approvals in this owner and workspace |
 | `list_records` | Optional `offset` | Return up to 100 record descriptions, never field values |
@@ -66,7 +90,7 @@ The human channel can also submit `generate`, `metadata`, and `use` under approv
 
 `list_tasks`, `list_records`, `list_grants`, and `list_sessions` use the same pagination as `audit`: at most 100 entries, plus `total` and `has_more`. A page is shorter when that is what fits in one 65,536-byte frame. The next `offset` is the number of entries already returned. Entries outside the administration owner and workspace are omitted. An oversized single entry returns `capacity reached`.
 
-Task entries are the stored approval plus `revoked`. Record entries are `id`, `service`, `origin`, `kind`, `revision`, `secret_version`, `deleted`, `signup`, `created_by`, and `task`. They never include field values. Metadata remains available only through an authorized task-scoped read. Grant entries are `id`, `record`, `recipient`, `fields`, `permissions`, `destinations`, `expires_at`, `revoked`, `version`, and `issuer_task`. Session entries are `id`, `principal`, `tasks`, `expires_at`, and `attached`. They never include the token or its digest. Task, record, and grant listings are refused while the vault is frozen or blocked. Session listing remains available. `status` still returns so the supervisor can see that condition.
+Task entries are the stored approval plus `revoked`. Record entries are `id`, `service`, `origin`, `kind`, `revision`, `secret_version`, `deleted`, `signup`, `created_by`, and `task`. They never include field values. Metadata remains available only through an authorized task-scoped read. Grant entries are `id`, `record`, `recipient`, `fields`, `permissions`, `destinations`, `expires_at`, `follow_active`, `revoked`, `version`, and `issuer_task`. Session entries are `id`, `principal`, `tasks`, `expires_at`, and `attached`. They never include the token or its digest. Task, record, and grant listings are refused while the vault is frozen or blocked. Session listing remains available. `status` still returns so the supervisor can see that condition.
 
 ## Sessions and MCP
 
@@ -96,6 +120,7 @@ A failed `serve`, `mcp`, or `admin` command prints `credman COMMAND: KIND` to st
 | 19 | `validated storage recovery required` |
 | 20 | `invalid encrypted agent vault` |
 | 21 | `agent vault is in use` |
+| 22 | `unsupported operating system` |
 
 ## Agent requests
 
@@ -118,7 +143,7 @@ The owner keeps a trusted-clock high-water mark. A backward step of at most five
 
 `usage` contains `request`, `record`, `fields`, `destination`, and `action`. Only action `Use` is supported. Basic destinations require exactly `Username` and `Password`. Bearer, header, and query destinations require exactly `ApiKey`.
 
-The owner prepares `/usr/bin/curl` before final authorization, then supplies credentials through private stdin for a fixed verified-HTTPS GET. Agents cannot choose the URL, headers, CA file, or command. Redirects, ambient curl configuration, proxies, and automatic retries are disabled. Response bodies, headers, and curl stderr are discarded. A receipt contains an attempt ID and delivery status, without secret values.
+The owner prepares curl from its [fixed system path](#platform-support) before final authorization, then supplies credentials through private stdin for a fixed verified-HTTPS GET. Agents cannot choose the URL, headers, CA file, or command. Redirects, ambient curl configuration, proxies, and automatic retries are disabled. Response bodies, headers, and curl stderr are discarded. A receipt contains an attempt ID and delivery status, without secret values.
 
 Task, grant, and attached-session authority are checked immediately before delivery, after durable intent publication. Expiry at that boundary cancels dispatch. Cached responses also require current authority. `Accepted` describes HTTP delivery, without proving registration or a verified login. An uncertain outcome is not automatically redispatched.
 

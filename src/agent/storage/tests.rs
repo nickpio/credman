@@ -1,14 +1,10 @@
 use super::*;
 use super::super::tests::{admin, agent, approval, fields, grant, input};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
-use tempfile::{tempdir, TempDir};
+use crate::platform::fixture::{mode, private_directory, set_mode, symlink};
+use tempfile::TempDir;
 
-pub(super) fn destination() -> TempDir {
-    let dir = tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
+pub(super) fn destination() -> TempDir { private_directory() }
 
 pub(super) fn reapprove(owner: &mut DurableVault, record: Uuid, now: Time) -> Uuid {
     let human = approval("human"); let th = human.id;
@@ -50,8 +46,7 @@ pub(super) fn fixture() -> Fixture {
 }
 
 pub(super) fn fixture_with_approvals(a: TaskApproval, b: TaskApproval) -> Fixture {
-    let dir = tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = private_directory();
     let seed = crypto::generate_mnemonic().unwrap();
     let mut owner = DurableVault::create(dir.path(), &seed).unwrap();
     let (ta, tb) = (a.id, b.id);
@@ -71,7 +66,7 @@ fn encrypted_roundtrip_reopen_and_idempotent_create() {
     assert_eq!(&bytes[..8], MAGIC);
     assert_ne!(&bytes[..8], b"CREDMAN\0");
     assert!(!bytes.windows(b"FAKE-canary-password".len()).any(|part| part == b"FAKE-canary-password"));
-    assert_eq!(fs::metadata(f.dir.path().join(STATE)).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(mode(&f.dir.path().join(STATE)), 0o600);
     drop(f.owner);
     let mut owner = DurableVault::open(f.dir.path(), &f.seed).unwrap();
     let retry = owner.mutate(&agent("a"), f.ta, f.request, f.create, 3).unwrap();
@@ -126,6 +121,35 @@ fn actual_pre_intent_write_failure_preserves_disk_memory_and_request_state() {
     assert!(!f.dir.path().join(PENDING).exists());
     assert_eq!(f.owner.read_secret(&agent("a"), f.ta, f.receipt.record, fields(&[Field::Password]), 3)
         .unwrap().expose()[&Field::Password], "FAKE-canary-password");
+}
+
+#[test]
+fn pre_rename_intent_write_failure_preserves_state_and_allows_continued_use() {
+    let mut f = fixture();
+    let original = fs::read(f.dir.path().join(STATE)).unwrap();
+    let generation = f.owner.app.generation;
+    let request = Uuid::new_v4();
+    f.owner.store.fault = Some(FaultPoint::IntentWrite);
+    let result = f.owner.mutate(&agent("a"), f.ta, request, Mutation::Patch {
+        record: f.receipt.record, expected: 1, values: input(&[(Field::Password, "never-published-intent")]),
+    }, 3);
+    assert_eq!(result.unwrap_err(), Error::NotPublished);
+    assert_eq!(fs::read(f.dir.path().join(STATE)).unwrap(), original);
+    assert_eq!(f.owner.app.generation, generation);
+    assert!(!f.owner.admin_frozen());
+    assert!(!f.dir.path().join(PENDING).exists());
+    let entries: BTreeSet<String> = fs::read_dir(f.dir.path()).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, ["owner.lock".to_string(), STATE.to_string()].into_iter().collect());
+    let receipt = f.owner.mutate(&agent("a"), f.ta, request, Mutation::Patch {
+        record: f.receipt.record, expected: 1, values: input(&[(Field::Password, "published-after-retry")]),
+    }, 3).unwrap();
+    assert_eq!(receipt.revision, 2);
+    drop(f.owner);
+    let mut reopened = DurableVault::open(f.dir.path(), &f.seed).unwrap();
+    assert_eq!(reopened.read_secret(&agent("a"), f.ta, f.receipt.record, fields(&[Field::Password]), 4)
+        .unwrap().expose()[&Field::Password], "published-after-retry");
 }
 
 #[test]
@@ -211,21 +235,21 @@ fn terminal_private_outcomes_are_persisted_without_plaintext_responses() {
 #[test]
 fn symlinked_parent_lock_or_state_and_unsafe_directory_are_rejected() {
     let f = fixture();
-    let alias_dir = tempdir().unwrap();
+    let alias_dir = private_directory();
     let alias = alias_dir.path().join("alias");
-    symlink(f.dir.path(), &alias).unwrap();
+    symlink(f.dir.path(), &alias);
     assert!(matches!(DurableVault::open(&alias, &f.seed), Err(Error::InvalidStorage)));
     drop(f.owner);
     let original = f.dir.path().join("kept-encrypted");
     fs::rename(f.dir.path().join(STATE), &original).unwrap();
-    symlink(&original, f.dir.path().join(STATE)).unwrap();
+    symlink(&original, f.dir.path().join(STATE));
     assert!(matches!(DurableVault::open(f.dir.path(), &f.seed), Err(Error::InvalidStorage)));
     fs::remove_file(f.dir.path().join(STATE)).unwrap();
     fs::rename(original, f.dir.path().join(STATE)).unwrap();
     fs::remove_file(f.dir.path().join("owner.lock")).unwrap();
-    symlink(f.dir.path().join(STATE), f.dir.path().join("owner.lock")).unwrap();
+    symlink(f.dir.path().join(STATE), f.dir.path().join("owner.lock"));
     assert!(matches!(DurableVault::open(f.dir.path(), &f.seed), Err(Error::InvalidStorage)));
-    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(f.dir.path(), 0o755);
     assert!(matches!(DurableVault::open(f.dir.path(), &f.seed), Err(Error::InvalidStorage)));
 }
 
@@ -299,16 +323,36 @@ fn version_2_header_opens_and_the_next_write_uses_associated_data() {
 }
 
 #[test]
+fn unseal_rejects_kdf_params_above_current_ceiling() {
+    let f = fixture();
+    let plaintext = snapshot::encode(&f.owner.app).unwrap();
+    let ceiling = KdfParams::current();
+    for above in [
+        KdfParams { m_kib: ceiling.m_kib + 1024, ..ceiling },
+        KdfParams { t_cost: ceiling.t_cost + 1, ..ceiling },
+        KdfParams { p_cost: ceiling.p_cost + 1, ..ceiling },
+    ] {
+        let key = crypto::derive_key(&f.seed, &f.owner.store.salt, &above).unwrap();
+        let image = seal_plaintext(&plaintext, &key, &f.owner.store.salt, above).unwrap();
+        assert!(matches!(unseal(&image, &f.seed), Err(Error::InvalidStorage)));
+    }
+}
+
+#[test]
 fn aged_receipts_compact_during_commit_and_later_work_survives_restart() {
     let mut f = fixture();
     let now = f.owner.app.last_time.unwrap();
     for cached in f.owner.app.requests.values_mut() { cached.at = Some(now - snapshot::RETRY_WINDOW); }
+    let before = fs::read(f.dir.path().join(STATE)).unwrap();
     assert_eq!(f.owner.read_secret(&agent("a"), f.ta, Uuid::nil(), fields(&[Field::Password]), now).unwrap_err(), Error::Denied);
-    assert!(f.owner.app.baselines.contains_key(&f.receipt.record));
-    assert!(f.owner.app.requests.values().all(|cached| cached.result.record != f.receipt.record));
+    assert!(!f.owner.app.baselines.contains_key(&f.receipt.record));
+    assert!(f.owner.app.requests.values().any(|cached| cached.result.record == f.receipt.record));
+    assert_eq!(fs::read(f.dir.path().join(STATE)).unwrap(), before);
     let created = f.owner.mutate(&agent("a"), f.ta, Uuid::new_v4(), Mutation::Create {
         kind: CredentialKind::Login, values: input(&[(Field::Username, "after-compact"), (Field::Password, "after-compact-secret")]),
     }, now).unwrap();
+    assert!(f.owner.app.baselines.contains_key(&f.receipt.record));
+    assert!(f.owner.app.requests.values().all(|cached| cached.result.record != f.receipt.record));
     drop(f.owner);
     let mut owner = DurableVault::open(f.dir.path(), &f.seed).unwrap();
     assert!(owner.app.records.contains_key(&created.record));

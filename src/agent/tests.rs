@@ -489,3 +489,161 @@ fn rejected_and_human_required_delivery_statuses_are_safe() {
         assert!(!serde_json::to_string(&result).unwrap().contains("FAKE-canary"));
     }
 }
+
+#[test]
+fn admin_patch_delete_and_revoke_enforce_task_scope() {
+    let (mut app, ta, _, r) = setup();
+    let shared = share(&mut app, ta, r.record, grant());
+    let gid = shared.grant.unwrap();
+
+    let mut wrong_service = approval("human");
+    wrong_service.service = "other-service".into();
+    wrong_service.share = None;
+    let ts = wrong_service.id;
+    app.approve_task(&admin(), wrong_service, 4).unwrap();
+
+    let mut wrong_origin = approval("human");
+    wrong_origin.origin = "https://other.example.invalid".into();
+    wrong_origin.share = None;
+    let to = wrong_origin.id;
+    app.approve_task(&admin(), wrong_origin, 4).unwrap();
+
+    let mut no_write = approval("human");
+    no_write.permissions.remove(&Permission::SecretWrite);
+    no_write.share = None;
+    let t_no_write = no_write.id;
+    app.approve_task(&admin(), no_write, 4).unwrap();
+
+    let mut no_password_field = approval("human");
+    no_password_field.fields.remove(&Field::Password);
+    no_password_field.share = None;
+    let t_no_pw = no_password_field.id;
+    app.approve_task(&admin(), no_password_field, 4).unwrap();
+
+    let mut no_delete = approval("human");
+    no_delete.permissions.remove(&Permission::EntryDelete);
+    no_delete.share = None;
+    let t_no_delete = no_delete.id;
+    app.approve_task(&admin(), no_delete, 4).unwrap();
+
+    let mut no_grant = approval("human");
+    no_grant.permissions.remove(&Permission::AccessGrant);
+    no_grant.share = None;
+    let t_no_grant = no_grant.id;
+    app.approve_task(&admin(), no_grant, 4).unwrap();
+
+    for bad_patch_task in [ts, to, t_no_write, t_no_pw] {
+        assert_eq!(app.mutate(&admin(), bad_patch_task, Uuid::new_v4(), Mutation::Patch {
+            record: r.record, expected: 2, values: input(&[(Field::Password, "rotated-fake-password")]),
+        }, 5).unwrap_err(), Error::Denied);
+    }
+    for bad_revoke_task in [ts, to, t_no_grant] {
+        assert_eq!(app.mutate(&admin(), bad_revoke_task, Uuid::new_v4(), Mutation::Revoke {
+            record: r.record, expected: 2, grant: gid,
+        }, 5).unwrap_err(), Error::Denied);
+    }
+    for bad_delete_task in [ts, to, t_no_delete] {
+        assert_eq!(app.mutate(&admin(), bad_delete_task, Uuid::new_v4(), Mutation::Delete {
+            record: r.record, expected: 2,
+        }, 5).unwrap_err(), Error::Denied);
+    }
+    assert_eq!(app.records[&r.record].revision, 2);
+    assert_eq!(app.records[&r.record].secret_version, 1);
+    assert!(!app.records[&r.record].deleted);
+    assert!(!app.grants[&gid].revoked);
+}
+
+#[test]
+fn scoped_admin_task_can_rotate_revoke_and_delete_agent_record() {
+    let (mut app, ta, tb, r) = setup();
+    let c = approval("c");
+    let tc = c.id;
+    app.approve_task(&admin(), c, 3).unwrap();
+    let mut human = approval("human");
+    human.share = None;
+    let th = human.id;
+    app.approve_task(&admin(), human, 3).unwrap();
+
+    let pinned = share(&mut app, ta, r.record, grant());
+    let mut following_spec = grant();
+    following_spec.recipient = "c".into();
+    following_spec.follow_active = true;
+    let following = app.mutate(&admin(), th, Uuid::new_v4(), Mutation::Share {
+        record: r.record, expected: 2, grant: following_spec,
+    }, 3).unwrap();
+
+    let rotated = app.mutate(&admin(), th, Uuid::new_v4(), Mutation::Patch {
+        record: r.record, expected: 3, values: input(&[(Field::Password, "admin-rotated-password")]),
+    }, 4).unwrap();
+    assert_eq!(rotated.revision, 4);
+    assert_eq!(app.records[&r.record].secret_version, 2);
+    assert_eq!(app.use_secret(&agent("b"), tb, r.record, fields(&[Field::Password]), "test-service", 5,
+        |_| panic!("pinned grant must not survive admin rotation")).unwrap_err(), Error::Denied);
+    app.use_secret(&agent("c"), tc, r.record, fields(&[Field::Password]), "test-service", 5, |values| {
+        assert_eq!(values[&Field::Password], "admin-rotated-password");
+        Ok(DeliveryStatus::Accepted)
+    }).unwrap();
+
+    let revoked = app.mutate(&admin(), th, Uuid::new_v4(), Mutation::Revoke {
+        record: r.record, expected: 4, grant: following.grant.unwrap(),
+    }, 6).unwrap();
+    assert_eq!(revoked.revision, 5);
+    assert_eq!(app.use_secret(&agent("c"), tc, r.record, fields(&[Field::Password]), "test-service", 6,
+        |_| panic!("revoked grant reached adapter")).unwrap_err(), Error::Denied);
+
+    let deleted = app.mutate(&admin(), th, Uuid::new_v4(), Mutation::Delete {
+        record: r.record, expected: 5,
+    }, 7).unwrap();
+    assert_eq!(deleted.revision, 6);
+    assert!(app.records[&r.record].deleted);
+    assert!(app.records[&r.record].values.0.is_empty());
+    assert!(app.grants[&pinned.grant.unwrap()].revoked);
+    app.generation = 1;
+    super::snapshot::encode(&app).unwrap();
+}
+
+#[test]
+fn whitespace_only_identifiers_are_rejected_in_approve_task_and_share() {
+    let mut fresh = Application::default();
+    let ws_owner_admin = AuthenticatedContext::from_authenticated_admin("   ".into(), "human".into(), "project".into());
+    let mut task = approval("a");
+    task.owner = "   ".into();
+    assert_eq!(fresh.approve_task(&ws_owner_admin, task, 1).unwrap_err(), Error::Invalid);
+
+    let mut fresh = Application::default();
+    let ws_workspace_admin = AuthenticatedContext::from_authenticated_admin("user".into(), "human".into(), "   ".into());
+    let mut task = approval("a");
+    task.workspace = "   ".into();
+    assert_eq!(fresh.approve_task(&ws_workspace_admin, task, 1).unwrap_err(), Error::Invalid);
+
+    let (mut app, ta, _, r) = setup();
+    assert_eq!(app.approve_task(&admin(), approval("   "), 3).unwrap_err(), Error::Invalid);
+    let mut task = approval("a");
+    task.service = " \t ".into();
+    assert_eq!(app.approve_task(&admin(), task, 3).unwrap_err(), Error::Invalid);
+    let mut task = approval("a");
+    task.origin = "\n ".into();
+    assert_eq!(app.approve_task(&admin(), task, 3).unwrap_err(), Error::Invalid);
+    let mut task = approval("a");
+    task.destinations.insert("   ".into());
+    assert_eq!(app.approve_task(&admin(), task, 3).unwrap_err(), Error::Invalid);
+    let mut task = approval("a");
+    task.share.as_mut().unwrap().recipients.insert("   ".into());
+    assert_eq!(app.approve_task(&admin(), task, 3).unwrap_err(), Error::Invalid);
+
+    let mut spec = grant();
+    spec.recipient = "   ".into();
+    assert_eq!(app.mutate(&agent("a"), ta, Uuid::new_v4(), Mutation::Share {
+        record: r.record, expected: 1, grant: spec,
+    }, 3).unwrap_err(), Error::Invalid);
+    let mut spec = grant();
+    spec.destinations = strings(&["   "]);
+    assert_eq!(app.mutate(&agent("a"), ta, Uuid::new_v4(), Mutation::Share {
+        record: r.record, expected: 1, grant: spec,
+    }, 3).unwrap_err(), Error::Invalid);
+    let mut spec = grant();
+    spec.destinations.insert(" \t ".into());
+    assert_eq!(app.mutate(&agent("a"), ta, Uuid::new_v4(), Mutation::Share {
+        record: r.record, expected: 1, grant: spec,
+    }, 3).unwrap_err(), Error::Invalid);
+}

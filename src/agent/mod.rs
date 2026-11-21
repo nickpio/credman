@@ -2,11 +2,8 @@
 //! Contexts, approvals, clock values and use callbacks come from trusted integration.
 
 mod snapshot;
-#[cfg(target_os = "linux")]
 mod storage;
-#[cfg(target_os = "linux")]
 pub(crate) use storage::DurableVault;
-#[cfg(target_os = "linux")]
 pub(crate) use storage::BackupSecret;
 
 mod admin_view;
@@ -266,6 +263,8 @@ pub(crate) enum Error {
     InvalidStorage,
     #[error("agent vault is in use")]
     InUse,
+    #[error("unsupported operating system")]
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,13 +502,14 @@ impl Application {
             return Err(Error::Denied);
         }
         if task.id.is_nil() || task.expires_at <= now || task.fields.is_empty() || task.permissions.is_empty()
-            || task.owner.is_empty() || task.principal.is_empty() || task.workspace.is_empty() || task.service.is_empty() || task.origin.is_empty()
+            || task.owner.trim().is_empty() || task.principal.trim().is_empty() || task.workspace.trim().is_empty()
+            || task.service.trim().is_empty() || task.origin.trim().is_empty()
             || [&task.owner, &task.principal, &task.workspace, &task.service, &task.origin].iter().any(|s| s.len() > 2048)
-            || task.destinations.len() > 32 || task.destinations.iter().any(|s| s.is_empty() || s.len() > 2048)
+            || task.destinations.len() > 32 || task.destinations.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
         { return Err(Error::Invalid); }
         if let Some(bounds) = &task.share {
             if bounds.recipients.is_empty() || bounds.recipients.len() > 32
-                || bounds.recipients.iter().any(|s| s.is_empty() || s.len() > 2048)
+                || bounds.recipients.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
                 || !bounds.fields.is_subset(&task.fields) || !bounds.permissions.is_subset(&task.permissions)
                 || !bounds.destinations.is_subset(&task.destinations) || bounds.expires_at > task.expires_at
                 || bounds.expires_at <= now || bounds.permissions.contains(&Permission::AccessGrant)
@@ -600,19 +600,27 @@ impl Application {
         match op {
             Mutation::Patch { values, .. } => {
                 if !values.valid() { return Err(Error::Invalid); }
-                if !self.can(ctx, t, r, SecretWrite, &values.fields(), None, now) { return Err(Error::Denied); }
+                if !ctx.admin {
+                    if !self.can(ctx, t, r, SecretWrite, &values.fields(), None, now) { return Err(Error::Denied); }
+                } else if r.service != t.service || r.origin != t.origin
+                    || !t.permissions.contains(&SecretWrite) || !values.fields().is_subset(&t.fields)
+                { return Err(Error::Denied); }
                 if (r.kind == CredentialKind::Login && values.0.contains_key(&Field::ApiKey))
                     || (r.kind == CredentialKind::ApiKey && values.0.contains_key(&Field::Password))
                 { return Err(Error::Invalid); }
             }
             Mutation::Delete { .. } => {
-                if !ctx.admin && !self.can(ctx, t, r, EntryDelete, &r.values.fields(), None, now) { return Err(Error::Denied); }
+                if !ctx.admin {
+                    if !self.can(ctx, t, r, EntryDelete, &r.values.fields(), None, now) { return Err(Error::Denied); }
+                } else if r.service != t.service || r.origin != t.origin || !t.permissions.contains(&EntryDelete) {
+                    return Err(Error::Denied);
+                }
             }
             Mutation::Share { grant, .. } => {
                 if grant.fields.is_empty() || grant.permissions.is_empty() || grant.expires_at <= now
-                    || grant.recipient.is_empty() || grant.recipient.len() > 2048
+                    || grant.recipient.trim().is_empty() || grant.recipient.len() > 2048
                     || grant.permissions.contains(&AccessGrant) || !grant.fields.is_subset(&r.values.fields())
-                    || grant.destinations.len() > 32 || grant.destinations.iter().any(|s| s.is_empty() || s.len() > 2048)
+                    || grant.destinations.len() > 32 || grant.destinations.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
                     || (grant.permissions.contains(&SecretUse) && grant.destinations.is_empty())
                 { return Err(Error::Invalid); }
                 if !ctx.admin {
@@ -633,7 +641,10 @@ impl Application {
             }
             Mutation::Revoke { grant, .. } => {
                 let g = self.grants.get(grant).ok_or(Error::Denied)?;
-                if g.record != id || (!ctx.admin && !self.can(ctx, t, r, AccessGrant, &g.spec.fields, None, now)) {
+                if g.record != id { return Err(Error::Denied); }
+                if !ctx.admin {
+                    if !self.can(ctx, t, r, AccessGrant, &g.spec.fields, None, now) { return Err(Error::Denied); }
+                } else if r.service != t.service || r.origin != t.origin || !t.permissions.contains(&AccessGrant) {
                     return Err(Error::Denied);
                 }
             }

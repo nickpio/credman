@@ -4,7 +4,7 @@ use aes_gcm::{
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use bip39::{Language, Mnemonic};
-use rand::RngCore;
+use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -96,27 +96,40 @@ impl VaultKey {
 /// Generate a BIP39 12-word English mnemonic (128-bit entropy) for synthetic tests.
 #[cfg(test)]
 pub fn generate_mnemonic() -> Result<String, CryptoError> {
-    let mut entropy = vec![0u8; 16];
-    rand::thread_rng().fill_bytes(&mut entropy);
-    let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)
+    let mut entropy = Zeroizing::new([0u8; 16]);
+    OsRng.fill_bytes(entropy.as_mut());
+    let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
         .map_err(|e| CryptoError::InvalidMnemonic(e.to_string()))?;
-    entropy.zeroize();
     Ok(mnemonic.to_string())
 }
 
-pub fn validate_mnemonic(phrase: &str) -> Result<(), CryptoError> {
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)
+fn parse_mnemonic(phrase: &str) -> Result<Mnemonic, CryptoError> {
+    let lowered = Zeroizing::new(phrase.to_lowercase());
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, &lowered)
         .map_err(|e| CryptoError::InvalidMnemonic(e.to_string()))?;
     if mnemonic.word_count() != 12 {
         return Err(CryptoError::InvalidMnemonic(
             "seed phrase must be exactly 12 BIP39 words".into(),
         ));
     }
-    Ok(())
+    Ok(mnemonic)
 }
 
+pub fn validate_mnemonic(phrase: &str) -> Result<(), CryptoError> {
+    parse_mnemonic(phrase).map(|_| ())
+}
+
+#[allow(dead_code)]
 pub fn normalize_mnemonic(phrase: &str) -> String {
-    phrase.split_whitespace().collect::<Vec<_>>().join(" ")
+    let lowered = Zeroizing::new(phrase.to_lowercase());
+    match Mnemonic::parse_in_normalized(Language::English, &lowered) {
+        Ok(mnemonic) => mnemonic.to_string(),
+        Err(_) => phrase
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 pub fn derive_key(
@@ -124,8 +137,8 @@ pub fn derive_key(
     salt: &[u8],
     params: &KdfParams,
 ) -> Result<VaultKey, CryptoError> {
-    validate_mnemonic(mnemonic)?;
-    let normalized = Zeroizing::new(normalize_mnemonic(mnemonic));
+    let parsed = parse_mnemonic(mnemonic)?;
+    let normalized = Zeroizing::new(parsed.to_string());
     derive_key_from_secret(normalized.as_bytes(), salt, params)
 }
 
@@ -147,13 +160,13 @@ pub fn derive_key_from_secret(
 
 pub fn random_salt() -> [u8; SALT_LEN] {
     let mut salt = [0u8; SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut salt);
     salt
 }
 
 pub fn random_nonce() -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    OsRng.fill_bytes(&mut nonce);
     nonce
 }
 
@@ -165,7 +178,12 @@ pub fn encrypt(key: &VaultKey, nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad: &
         .map_err(|_| CryptoError::Encrypt)
 }
 
-pub fn decrypt(key: &VaultKey, nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub fn decrypt(
+    key: &VaultKey,
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     if nonce.len() != NONCE_LEN {
         return Err(CryptoError::BadNonce);
     }
@@ -173,6 +191,7 @@ pub fn decrypt(key: &VaultKey, nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> R
     let nonce = Nonce::from_slice(nonce);
     cipher
         .decrypt(nonce, Payload { msg: ciphertext, aad })
+        .map(Zeroizing::new)
         .map_err(|_| CryptoError::Decrypt)
 }
 
@@ -190,14 +209,38 @@ mod tests {
     #[test]
     fn rejects_non_twelve_word_phrase() {
         // Valid BIP39 24-word mnemonic must still be rejected by credman.
-        let mut entropy = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut entropy);
-        let long = Mnemonic::from_entropy_in(Language::English, &entropy)
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(entropy.as_mut());
+        let long = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
             .unwrap()
             .to_string();
         assert_eq!(long.split_whitespace().count(), 24);
         let err = validate_mnemonic(&long).unwrap_err();
         assert!(err.to_string().contains("12"));
+    }
+
+    #[test]
+    fn mnemonic_case_and_whitespace_normalize_to_same_key() {
+        let canonical = generate_mnemonic().unwrap();
+        let messy = format!(
+            "  {}  ",
+            canonical
+                .split_whitespace()
+                .map(str::to_uppercase)
+                .collect::<Vec<_>>()
+                .join("   \t\n ")
+        );
+        validate_mnemonic(&messy).unwrap();
+        assert_eq!(normalize_mnemonic(&messy), canonical);
+        let salt = random_salt();
+        let params = KdfParams {
+            m_kib: 16,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let a = derive_key(&canonical, &salt, &params).unwrap();
+        let b = derive_key(&messy, &salt, &params).unwrap();
+        assert_eq!(a.as_bytes(), b.as_bytes());
     }
 
     #[test]
@@ -210,7 +253,7 @@ mod tests {
         let pt = b"hello vault";
         let ct = encrypt(&key, &nonce, pt, b"header").unwrap();
         let out = decrypt(&key, &nonce, &ct, b"header").unwrap();
-        assert_eq!(out, pt);
+        assert_eq!(out.as_slice(), pt.as_slice());
         assert!(decrypt(&key, &nonce, &ct, b"other-header").is_err());
     }
 

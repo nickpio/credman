@@ -40,7 +40,7 @@ fn validate_session_tasks(app: &Application, ctx: &AuthenticatedContext, princip
     tasks: &[Uuid], now: Time, frozen: bool) -> Result<(), Error> {
     if !ctx.admin { return Err(Error::Denied); }
     if frozen { return Err(Error::RecoveryRequired); }
-    if app.clock_frozen { return Err(Error::ClockRecoveryRequired); }
+    let now = app.effective_time(now)?;
     if tasks.is_empty() || tasks.iter().any(|id| app.tasks.get(id).is_none_or(|task|
         task.owner != ctx.owner() || task.workspace != ctx.workspace() || task.principal != principal
         || now >= task.expires_at || app.revoked_tasks.contains(id)))
@@ -109,8 +109,8 @@ fn grant_view(id: Uuid, grant: &Grant) -> Value {
     json!({
         "id": id, "record": grant.record, "recipient": grant.spec.recipient, "fields": grant.spec.fields,
         "permissions": grant.spec.permissions, "destinations": grant.spec.destinations,
-        "expires_at": grant.spec.expires_at, "revoked": grant.revoked, "version": grant.version,
-        "issuer_task": grant.issuer_task,
+        "expires_at": grant.spec.expires_at, "follow_active": grant.spec.follow_active,
+        "revoked": grant.revoked, "version": grant.version, "issuer_task": grant.issuer_task,
     })
 }
 
@@ -138,7 +138,6 @@ pub(crate) fn bounded_page(key: &str, items: Vec<Value>, offset: usize) -> Resul
     }
 }
 
-#[cfg(target_os = "linux")]
 impl super::storage::DurableVault {
     pub(crate) fn operational_status(&self, ctx: &AuthenticatedContext) -> Result<Value, Error> {
         status_value(self.admin_app(), ctx, self.admin_frozen())
@@ -154,6 +153,10 @@ impl super::storage::DurableVault {
     }
     pub(crate) fn validate_session_tasks(&self, ctx: &AuthenticatedContext, principal: &str, tasks: &[Uuid], now: Time) -> Result<(), Error> {
         validate_session_tasks(self.admin_app(), ctx, principal, tasks, now, self.admin_frozen())
+    }
+    pub(crate) fn session_clock(&self, now: Time) -> Result<Time, Error> {
+        if self.admin_frozen() { return Err(Error::RecoveryRequired); }
+        self.admin_app().effective_time(now)
     }
 }
 
@@ -225,7 +228,8 @@ mod tests {
         assert_eq!(listed["version"], 1);
         assert_eq!(listed["issuer_task"], json!(ta));
         assert_eq!(listed["expires_at"], 100);
-        assert!(listed.get("values").is_none() && listed.get("follow_active").is_none());
+        assert!(listed.get("values").is_none());
+        assert_eq!(listed["follow_active"], false);
         assert_eq!(grants_page(&app, &admin(), 0, Some(receipt.record), false).unwrap()["total"], 1);
         assert_eq!(grants_page(&app, &admin(), 0, Some(Uuid::new_v4()), false).unwrap()["total"], 0);
 
@@ -303,5 +307,47 @@ mod tests {
         assert_eq!(validate_session_tasks(&app, &admin(), "a", &[ta], 4, false), Err(Error::Invalid));
         app.clock_frozen = true;
         assert_eq!(validate_session_tasks(&app, &admin(), "b", &[tb], 4, false), Err(Error::ClockRecoveryRequired));
+    }
+
+    #[test]
+    fn grant_list_reports_follow_active_flag() {
+        let (mut app, ta, _, receipt) = setup();
+        app.tasks.get_mut(&ta).unwrap().share.as_mut().unwrap().allow_follow_active = true;
+        let mut following = grant();
+        following.follow_active = true;
+        app.mutate(&peer("a"), ta, Uuid::new_v4(), Mutation::Share {
+            record: receipt.record, expected: 1, grant: following,
+        }, 3).unwrap();
+        let grants = grants_page(&app, &admin(), 0, Some(receipt.record), false).unwrap();
+        encoded_clean(&grants);
+        assert_eq!(grants["total"], 1);
+        let listed = &grants["grants"][0];
+        assert!(listed.get("values").is_none());
+        assert_eq!(listed["follow_active"], true);
+    }
+
+    #[test]
+    fn session_task_validation_enforces_monotonic_clock_high_water() {
+        let (mut app, ta, _, receipt) = setup();
+        app.metadata(&peer("a"), ta, receipt.record, [Field::Label].into_iter().collect(), 999).unwrap();
+        assert!(validate_session_tasks(&app, &admin(), "a", &[ta], 999 - CLOCK_SKEW_TOLERANCE, false).is_ok());
+        assert_eq!(
+            validate_session_tasks(&app, &admin(), "a", &[ta], 999 - (CLOCK_SKEW_TOLERANCE + 1), false),
+            Err(Error::ClockRecoveryRequired),
+        );
+        let mut later = approval("a");
+        later.expires_at = 2000;
+        later.share.as_mut().unwrap().expires_at = 2000;
+        let later_id = later.id;
+        app.approve_task(&admin(), later, 1000).unwrap();
+        assert_eq!(
+            validate_session_tasks(&app, &admin(), "a", &[ta], 1000 - CLOCK_SKEW_TOLERANCE, false),
+            Err(Error::Invalid),
+        );
+        assert!(validate_session_tasks(&app, &admin(), "a", &[later_id], 1000 - CLOCK_SKEW_TOLERANCE, false).is_ok());
+        assert_eq!(
+            validate_session_tasks(&app, &admin(), "a", &[later_id], 1000 - (CLOCK_SKEW_TOLERANCE + 1), false),
+            Err(Error::ClockRecoveryRequired),
+        );
     }
 }

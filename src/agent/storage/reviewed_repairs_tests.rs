@@ -118,7 +118,7 @@ fn missing_initial_recovery_rejects_wrong_seed_malformed_nonempty_and_symlinked_
             }
             _ => {
                 fs::rename(&path, dir.path().join("kept-initial-evidence")).unwrap();
-                std::os::unix::fs::symlink("kept-initial-evidence", &path).unwrap();
+                crate::platform::fixture::symlink("kept-initial-evidence", &path);
             }
         }
         let retained = fs::read(&path).unwrap();

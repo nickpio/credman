@@ -2,13 +2,15 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
+use zeroize::Zeroizing;
+
+use crate::platform::{self, Stream};
 
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_NESTING: usize = 32;
@@ -36,8 +38,46 @@ impl fmt::Display for ChannelError {
 
 impl std::error::Error for ChannelError {}
 
+pub(crate) struct PartialFrame {
+    header: [u8; 4],
+    header_len: usize,
+    payload: Option<Zeroizing<Vec<u8>>>,
+    payload_len: usize,
+    started: Option<Instant>,
+}
+
+impl PartialFrame {
+    pub(crate) fn new() -> Self {
+        Self {
+            header: [0; 4],
+            header_len: 0,
+            payload: None,
+            payload_len: 0,
+            started: None,
+        }
+    }
+
+    pub(crate) fn in_progress(&self) -> bool {
+        self.started.is_some()
+    }
+
+    fn reset(&mut self) {
+        self.header = [0; 4];
+        self.header_len = 0;
+        self.payload = None;
+        self.payload_len = 0;
+        self.started = None;
+    }
+}
+
+impl Default for PartialFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct FramedChannel {
-    stream: UnixStream,
+    stream: Stream,
     read_timeout: Duration,
     write_timeout: Duration,
     poisoned: bool,
@@ -53,7 +93,7 @@ impl fmt::Debug for FramedChannel {
 
 impl FramedChannel {
     pub fn new(
-        stream: UnixStream,
+        stream: Stream,
         read_timeout: Duration,
         write_timeout: Duration,
     ) -> Result<Self, ChannelError> {
@@ -66,14 +106,14 @@ impl FramedChannel {
             return Err(ChannelError::InvalidConfiguration);
         }
         // The caller transfers exclusive transport ownership, including any clones.
-        if stream.set_nonblocking(false).is_err() {
+        if platform::configure_stream(&stream).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(ChannelError::Io);
         }
         Ok(Self { stream, read_timeout, write_timeout, poisoned: false })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -82,6 +122,78 @@ impl FramedChannel {
         self.poisoned = true;
         let _ = self.stream.shutdown(Shutdown::Both);
         Err(error)
+    }
+
+    pub(crate) fn check_deadline(&mut self, partial: &PartialFrame) -> Result<(), ChannelError> {
+        if self.poisoned {
+            return Err(ChannelError::Poisoned);
+        }
+        if partial.started.is_some_and(|s| s.elapsed() >= self.read_timeout) {
+            return self.fail(ChannelError::Timeout);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_receive(&mut self, partial: &mut PartialFrame) -> Result<Option<Value>, ChannelError> {
+        loop {
+            self.check_deadline(partial)?;
+            if partial.header_len < 4 {
+                let buf = &mut partial.header[partial.header_len..];
+                let n = match platform::receive_nonblocking(&self.stream, buf) {
+                    Ok(n) => n,
+                    Err(error) => match error.kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => return Ok(None),
+                        _ => return self.fail(ChannelError::Io),
+                    },
+                };
+                if n == 0 {
+                    return self.fail(ChannelError::Io);
+                }
+                if partial.started.is_none() {
+                    partial.started = Some(Instant::now());
+                }
+                partial.header_len += n;
+                if partial.header_len == 4 {
+                    let size = u32::from_be_bytes(partial.header) as usize;
+                    if !(1..=MAX_FRAME_BYTES).contains(&size) {
+                        return self.fail(ChannelError::InvalidFrame);
+                    }
+                    partial.payload = Some(Zeroizing::new(vec![0; size]));
+                    partial.payload_len = 0;
+                }
+                continue;
+            }
+            let done = {
+                let Some(payload) = partial.payload.as_mut() else {
+                    return self.fail(ChannelError::InvalidFrame);
+                };
+                let buf = &mut payload[partial.payload_len..];
+                let n = match platform::receive_nonblocking(&self.stream, buf) {
+                    Ok(n) => n,
+                    Err(error) => match error.kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => return Ok(None),
+                        _ => return self.fail(ChannelError::Io),
+                    },
+                };
+                if n == 0 {
+                    return self.fail(ChannelError::Io);
+                }
+                partial.payload_len += n;
+                partial.payload_len == payload.len()
+            };
+            if done {
+                let Some(bytes) = partial.payload.take() else {
+                    return self.fail(ChannelError::InvalidFrame);
+                };
+                partial.reset();
+                return match strict_json(&bytes) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) => self.fail(error),
+                };
+            }
+        }
     }
 
     pub fn receive(&mut self) -> Result<Value, ChannelError> {
@@ -97,7 +209,7 @@ impl FramedChannel {
             if !(1..=MAX_FRAME_BYTES).contains(&size) {
                 return Err(ChannelError::InvalidFrame);
             }
-            let mut bytes = vec![0; size];
+            let mut bytes = Zeroizing::new(vec![0; size]);
             read_until(&mut self.stream, &mut bytes, deadline)?;
             strict_json(&bytes)
         })();
@@ -114,7 +226,7 @@ impl FramedChannel {
         let result = (|| {
             // Validate depth before serialization, which itself recursively walks Value.
             validate_depth(value, 0)?;
-            let mut buffer = FrameBuffer(Vec::new());
+            let mut buffer = FrameBuffer(Zeroizing::new(Vec::new()));
             serde_json::to_writer(&mut buffer, value).map_err(|_| ChannelError::InvalidFrame)?;
             let bytes = buffer.0;
             if bytes.is_empty() {
@@ -138,7 +250,7 @@ impl Drop for FramedChannel {
     }
 }
 
-struct FrameBuffer(Vec<u8>);
+struct FrameBuffer(Zeroizing<Vec<u8>>);
 
 /// Preflight locally generated output without allocating or touching a live channel.
 pub(crate) fn fits_frame(value: &Value) -> bool {
@@ -180,10 +292,9 @@ fn io_error(error: std::io::Error) -> ChannelError {
     }
 }
 
-fn read_until(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<(), ChannelError> {
+fn read_until(stream: &mut Stream, mut bytes: &mut [u8], deadline: Instant) -> Result<(), ChannelError> {
     while !bytes.is_empty() {
-        stream.set_read_timeout(Some(remaining(deadline)?)).map_err(io_error)?;
-        match stream.read(bytes) {
+        match platform::read_timeout(stream, bytes, remaining(deadline)?) {
             Ok(0) => return Err(ChannelError::Io),
             Ok(count) => bytes = &mut bytes[count..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -193,10 +304,9 @@ fn read_until(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) 
     Ok(())
 }
 
-fn write_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> Result<(), ChannelError> {
+fn write_until(stream: &mut Stream, mut bytes: &[u8], deadline: Instant) -> Result<(), ChannelError> {
     while !bytes.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?)).map_err(io_error)?;
-        match stream.write(bytes) {
+        match platform::write_timeout(stream, bytes, remaining(deadline)?) {
             Ok(0) => return Err(ChannelError::Io),
             Ok(count) => bytes = &bytes[count..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -269,24 +379,25 @@ impl<'de> Visitor<'de> for JsonSeed {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::Read;
     use serde_json::json;
 
-    fn channel() -> (FramedChannel, UnixStream) {
-        let (local, peer) = UnixStream::pair().unwrap();
+    fn channel() -> (FramedChannel, Stream) {
+        let (local, peer) = platform::fixture::stream_pair();
         (FramedChannel::new(local, Duration::from_millis(100), Duration::from_millis(100)).unwrap(), peer)
     }
 
-    fn raw(peer: &mut UnixStream, bytes: &[u8]) {
+    fn raw(peer: &mut Stream, bytes: &[u8]) {
         peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
         peer.write_all(bytes).unwrap();
     }
 
     #[test]
     fn pair_roundtrip_multiple_frames_and_safe_debug() {
-        let (left, right) = UnixStream::pair().unwrap();
+        let (left, right) = platform::fixture::stream_pair();
         let mut a = FramedChannel::new(left, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         let mut b = FramedChannel::new(right, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         for value in [json!({"credential": "synthetic-marker"}), json!([null, true, 1, -2, 1.25]), json!("ok")] {
@@ -428,7 +539,76 @@ mod tests {
 
     #[test]
     fn zero_deadline_is_rejected() {
-        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (stream, _peer) = platform::fixture::stream_pair();
         assert_eq!(FramedChannel::new(stream, Duration::ZERO, Duration::from_secs(1)).unwrap_err(), ChannelError::InvalidConfiguration);
+    }
+
+    #[test]
+    fn try_receive_handles_incremental_partial_reads() {
+        let (local, mut peer) = platform::fixture::stream_pair();
+        let mut receiver = FramedChannel::new(local, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
+        let mut partial = PartialFrame::new();
+        assert!(!partial.in_progress());
+        assert_eq!(receiver.try_receive(&mut partial), Ok(None));
+        assert!(!partial.in_progress());
+
+        let body = br#"{"ok":true,"item":"synthetic"}"#;
+        let header = (body.len() as u32).to_be_bytes();
+        peer.write_all(&header[..2]).unwrap();
+        assert_eq!(receiver.try_receive(&mut partial), Ok(None));
+        assert!(partial.in_progress());
+
+        peer.write_all(&header[2..]).unwrap();
+        peer.write_all(&body[..6]).unwrap();
+        assert_eq!(receiver.try_receive(&mut partial), Ok(None));
+        assert!(partial.in_progress());
+
+        peer.write_all(&body[6..]).unwrap();
+        assert_eq!(receiver.try_receive(&mut partial), Ok(Some(json!({"ok": true, "item": "synthetic"}))));
+        assert!(!partial.in_progress());
+        assert!(!receiver.is_poisoned());
+
+        raw(&mut peer, br#"{"next":2}"#);
+        assert_eq!(receiver.try_receive(&mut partial), Ok(Some(json!({"next": 2}))));
+        assert!(!partial.in_progress());
+    }
+
+    #[test]
+    fn try_receive_stalled_partial_frame_times_out_and_poisons() {
+        let (local, mut peer) = platform::fixture::stream_pair();
+        let mut receiver = FramedChannel::new(local, Duration::from_millis(50), Duration::from_millis(50)).unwrap();
+        let mut partial = PartialFrame::new();
+        peer.write_all(&[0, 0, 0, 4, b'{']).unwrap();
+        assert_eq!(receiver.try_receive(&mut partial), Ok(None));
+        assert!(partial.in_progress());
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(receiver.check_deadline(&partial), Err(ChannelError::Timeout));
+        assert!(receiver.is_poisoned());
+        assert_eq!(receiver.check_deadline(&partial), Err(ChannelError::Poisoned));
+        assert_eq!(receiver.try_receive(&mut partial), Err(ChannelError::Poisoned));
+
+        let (local, mut peer) = platform::fixture::stream_pair();
+        let mut receiver = FramedChannel::new(local, Duration::from_millis(50), Duration::from_millis(50)).unwrap();
+        let mut partial = PartialFrame::new();
+        peer.write_all(&[0, 0]).unwrap();
+        assert_eq!(receiver.try_receive(&mut partial), Ok(None));
+        assert!(partial.in_progress());
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(receiver.try_receive(&mut partial), Err(ChannelError::Timeout));
+        assert!(receiver.is_poisoned());
+        assert_eq!(receiver.send(&json!(null)), Err(ChannelError::Poisoned));
+    }
+
+    #[test]
+    fn try_receive_invalid_length_poisons() {
+        for length in [0u32, MAX_FRAME_BYTES as u32 + 1, u32::MAX] {
+            let (mut receiver, mut peer) = channel();
+            let mut partial = PartialFrame::new();
+            peer.write_all(&length.to_be_bytes()).unwrap();
+            assert_eq!(receiver.try_receive(&mut partial), Err(ChannelError::InvalidFrame));
+            assert!(receiver.is_poisoned());
+            assert_eq!(receiver.try_receive(&mut partial), Err(ChannelError::Poisoned));
+            assert_eq!(receiver.send(&json!(null)), Err(ChannelError::Poisoned));
+        }
     }
 }
