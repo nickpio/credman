@@ -428,3 +428,19 @@ fn rekey_replaces_the_seed_and_interruption_stays_recoverable() {
     assert!(DurableVault::open(f.dir.path(), &f.seed).is_err());
     assert!(DurableVault::open(f.dir.path(), &new_seed).is_ok());
 }
+
+#[test]
+fn per_operation_serialization_work_is_pinned() {
+    let mut f = fixture();
+    // A denied call at a later time only advances the clock. That fast path must not serialize.
+    let before = crate::agent::snapshot::serializations();
+    let denied = f.owner.mutate(&agent("a"), Uuid::new_v4(), Uuid::new_v4(), f.create.clone(), 3);
+    assert!(denied.is_err());
+    assert_eq!(crate::agent::snapshot::serializations(), before);
+
+    // A real mutation currently serializes 3 times: twice in clock_only_difference, once when publishing.
+    // The per-operation mutated flag (follow-up change) is expected to lower this to 1.
+    let before = crate::agent::snapshot::serializations();
+    f.owner.approve_task(&admin(), approval("c"), 5).unwrap();
+    assert_eq!(crate::agent::snapshot::serializations() - before, 3);
+}

@@ -181,19 +181,30 @@ impl Store {
         false
     }
 
+    /// Latches `blocked` when a pending intent exists. Returns true when publication must not be attempted.
+    fn publication_blocked(&mut self) -> bool {
+        if self.blocked || pending_exists(&self.dir) != Ok(false) { self.blocked = true; }
+        self.blocked
+    }
+
+    #[cfg(test)]
     fn publish(&mut self, app: &Application) -> Publication {
+        if self.publication_blocked() { return Publication::Unknown; }
+        let Ok(plaintext) = snapshot::encode(app) else { return Publication::NotPublished };
+        self.publish_encoded(app, &plaintext)
+    }
+
+    /// Publishes plaintext already validated and serialized by `snapshot::encode`, so it is not re-checked.
+    fn publish_encoded(&mut self, app: &Application, plaintext: &[u8]) -> Publication {
         let key = self.key.clone();
         let salt = self.salt;
         let kdf = self.kdf;
-        self.publish_with(app, &key, salt, kdf)
+        self.publish_with(app, plaintext, &key, salt, kdf)
     }
 
-    fn publish_with(&mut self, app: &Application, key: &VaultKey, salt: [u8; SALT_LEN], kdf: KdfParams) -> Publication {
-        if self.blocked || pending_exists(&self.dir) != Ok(false) {
-            self.blocked = true;
-            return Publication::Unknown;
-        }
-        let image = match seal(app, key, &salt, kdf) {
+    fn publish_with(&mut self, app: &Application, plaintext: &[u8], key: &VaultKey, salt: [u8; SALT_LEN], kdf: KdfParams) -> Publication {
+        if self.publication_blocked() { return Publication::Unknown; }
+        let image = match seal_plaintext(plaintext, key, &salt, kdf) {
             Ok(bytes) => bytes, Err(_) => return Publication::NotPublished,
         };
         let temp = format!("candidate-{}.v2", Uuid::new_v4());
@@ -252,7 +263,7 @@ impl DurableVault {
 
     fn create_from_app(path: &Path, mnemonic: &str, app: Application) -> Result<Self, Error> {
         // Validate and size-check the complete copy before acquiring/touching a destination.
-        snapshot::encode(&app)?;
+        let plaintext = snapshot::encode(&app)?;
         let (dir, lock) = Store::acquire(path)?;
         if read_image(&dir, STATE)?.is_some() { return Err(Error::Conflict); }
         let salt = crypto::random_salt();
@@ -262,7 +273,7 @@ impl DurableVault {
             store: Store { dir, _lock: lock, key, salt, kdf, current_image: None, blocked: false,
                 persisted_last_time: None, persisted_frozen: false,
                 #[cfg(test)] fault: INITIAL_PUBLICATION_FAULT.with(|fault| fault.take()) } };
-        match owner.store.publish(&owner.app) {
+        match owner.store.publish_encoded(&owner.app, &plaintext) {
             Publication::Durable => { owner.frozen = owner.store.blocked; Ok(owner) },
             Publication::NotPublished => Err(Error::NotPublished),
             Publication::Unknown => Err(Error::RecoveryRequired),
@@ -285,24 +296,51 @@ impl DurableVault {
         if self.frozen || self.store.blocked { Err(Error::RecoveryRequired) } else { Ok(()) }
     }
 
-    fn commit(&mut self, mut candidate: Application) -> Result<(), Error> {
-        self.ready()?;
-        let clock_only = snapshot::clock_only_difference(&self.app, &candidate)?;
-        let due = match (self.store.persisted_last_time, candidate.last_time) {
+    fn clock_persist_due(&self, now: Option<Time>) -> bool {
+        match (self.store.persisted_last_time, now) {
             (Some(base), Some(now)) => now.saturating_sub(base) >= CLOCK_PERSIST_INTERVAL,
             (None, Some(_)) | (Some(_), None) => true,
             (None, None) => false,
-        };
+        }
+    }
+
+    fn commit(&mut self, candidate: Application) -> Result<(), Error> {
+        self.ready()?;
+        let clock_only = snapshot::clock_only_difference(&self.app, &candidate)?;
         // Rollback detection across a restart is coarse by up to CLOCK_PERSIST_INTERVAL.
         // The running owner still rejects a clock step behind its in-memory high-water immediately.
-        if clock_only && !due && candidate.clock_frozen == self.store.persisted_frozen {
+        if clock_only && !self.clock_persist_due(candidate.last_time) && candidate.clock_frozen == self.store.persisted_frozen {
             self.app.last_time = candidate.last_time;
             return Ok(());
         }
+        self.publish_candidate(candidate)
+    }
+
+    /// Commit a change limited to `last_time` and `clock_frozen`. The fast path neither clones nor serializes.
+    fn commit_clock(&mut self, last_time: Option<Time>, clock_frozen: bool) -> Result<(), Error> {
+        self.ready()?;
+        if clock_frozen == self.app.clock_frozen && clock_frozen == self.store.persisted_frozen && !self.clock_persist_due(last_time) {
+            debug_assert!({
+                let mut expected = self.app.clone();
+                expected.last_time = last_time;
+                expected.clock_frozen = clock_frozen;
+                matches!(snapshot::uncounted(|| snapshot::clock_only_difference(&self.app, &expected)), Ok(true))
+            });
+            self.app.last_time = last_time;
+            return Ok(());
+        }
+        let mut candidate = self.app.clone();
+        candidate.last_time = last_time;
+        candidate.clock_frozen = clock_frozen;
+        self.publish_candidate(candidate)
+    }
+
+    fn publish_candidate(&mut self, mut candidate: Application) -> Result<(), Error> {
         candidate.generation = self.app.generation.checked_add(1).ok_or(Error::Capacity)?;
-        // Invalid staging must fail before any file operation; never publish an unchecked image.
+        // Validate, then serialize once. Invalid staging fails before any file operation.
         snapshot::validate(&candidate)?;
-        match self.store.publish(&candidate) {
+        let plaintext = snapshot::serialize(&candidate).map_err(|_| Error::NotPublished)?;
+        match self.store.publish_encoded(&candidate, &plaintext) {
             Publication::NotPublished => Err(Error::NotPublished),
             Publication::Unknown => { self.frozen = true; Err(Error::RecoveryRequired) },
             Publication::Durable => { self.app = candidate; self.frozen = self.store.blocked; Ok(()) },
@@ -322,10 +360,7 @@ impl DurableVault {
                 let next_time = self.app.last_time.max(candidate.last_time);
                 let next_frozen = self.app.clock_frozen | candidate.clock_frozen;
                 if next_time != self.app.last_time || next_frozen != self.app.clock_frozen {
-                    let mut clock_candidate = self.app.clone();
-                    clock_candidate.last_time = next_time;
-                    clock_candidate.clock_frozen = next_frozen;
-                    self.commit(clock_candidate)?;
+                    self.commit_clock(next_time, next_frozen)?;
                 }
                 Err(error)
             }
@@ -338,9 +373,8 @@ impl DurableVault {
         match self.app.effective_time(now) {
             Ok(effective) => Ok(effective),
             Err(Error::ClockRecoveryRequired) if !self.app.clock_frozen => {
-                let mut clock_candidate = self.app.clone();
-                clock_candidate.clock_frozen = true;
-                self.commit(clock_candidate)?;
+                let last_time = self.app.last_time;
+                self.commit_clock(last_time, true)?;
                 Err(Error::ClockRecoveryRequired)
             }
             Err(error) => Err(error),
@@ -360,7 +394,9 @@ impl DurableVault {
         let salt = crypto::random_salt();
         let kdf = KdfParams::current();
         let key = crypto::derive_key(new_mnemonic, &salt, &kdf).map_err(|_| Error::InvalidStorage)?;
-        match self.store.publish_with(&candidate, &key, salt, kdf) {
+        // Serialization failure was historically reported as NotPublished, after key derivation.
+        let plaintext = snapshot::serialize(&candidate).map_err(|_| Error::NotPublished)?;
+        match self.store.publish_with(&candidate, &plaintext, &key, salt, kdf) {
             Publication::NotPublished => Err(Error::NotPublished),
             Publication::Unknown => { self.frozen = true; Err(Error::RecoveryRequired) },
             Publication::Durable => { self.app = candidate; self.frozen = self.store.blocked; Ok(()) },

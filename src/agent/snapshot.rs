@@ -33,6 +33,34 @@ struct Snapshot {
 
 pub(super) fn encode(app: &Application) -> Result<Zeroizing<Vec<u8>>, Error> {
     validate(app)?;
+    serialize(app)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of snapshot serializations on this thread. Test builds only; used to pin the work done per operation.
+#[cfg(test)]
+pub(super) fn serializations() -> usize { SERIALIZATIONS.with(|count| count.get()) }
+
+/// Runs test-only verification work without counting its serializations.
+#[cfg(test)]
+pub(super) fn uncounted<R>(work: impl FnOnce() -> R) -> R {
+    let saved = SERIALIZATIONS.with(|count| count.get());
+    let result = work();
+    SERIALIZATIONS.with(|count| count.set(saved));
+    result
+}
+
+#[cfg(not(test))]
+pub(super) fn uncounted<R>(work: impl FnOnce() -> R) -> R { work() }
+
+/// Serialize without validating. Callers that already ran `validate` use this to avoid a second pass.
+pub(super) fn serialize(app: &Application) -> Result<Zeroizing<Vec<u8>>, Error> {
+    #[cfg(test)]
+    SERIALIZATIONS.with(|count| count.set(count.get() + 1));
     let snapshot = Snapshot {
         schema: 3, generation: app.generation,
         tasks: app.tasks.values().cloned().collect(), records: app.records.values().cloned().collect(),
