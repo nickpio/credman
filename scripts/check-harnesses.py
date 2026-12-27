@@ -96,9 +96,11 @@ def main():
             hermes_hashes[str(relative)] = stage_file(source, destination)
             sources['hermes:' + str(relative)] = source
             snapshot_hashes['hermes:' + str(relative)] = hermes_hashes[str(relative)]
+        lib64 = Path('/usr/lib64')
+        lib64_mount = ['--symlink', 'usr/lib64', '/lib64'] if lib64.is_dir() and lib64.resolve() != Path('/usr/lib').resolve() else ['--symlink', 'usr/lib', '/lib64']
         command = ['bwrap', '--die-with-parent', '--new-session', '--unshare-all',
             '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/bin', '/sbin',
-            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--proc', '/proc', '--dev', '/dev',
+            '--symlink', 'usr/lib', '/lib', *lib64_mount, '--proc', '/proc', '--dev', '/dev',
             '--dir', '/etc', '--dir', '/opt', '--dir', '/home/tester', '--tmpfs', '/tmp',
             '--ro-bind', str(staged), '/repo', '--ro-bind', str(staged_binary), '/opt/credman',
             '--ro-bind', str(hermes_source), '/opt/hermes', '--bind', str(runtime), '/scratch',

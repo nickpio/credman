@@ -8,7 +8,6 @@ readme = "README.md"
 
 [dependencies]
 aes-gcm = "0.10"
-anyhow = "1"
 argon2 = "0.5"
 bip39 = "2"
 chrono = "0.4"

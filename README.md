@@ -428,6 +428,8 @@ python3 -B tests/check_isolated_runner.py
 python3 -B scripts/check-docs.py
 ```
 
+`scripts/check-docs.py` also fails if a helper under `scripts/`, `tests/`, or `examples/` is unreferenced, or if generated Python bytecode is present in the tree.
+
 Acceptance checks drive real MCP subprocesses against one durable owner and
 synthetic HTTPS endpoints — generation, sharing, revocation, session
 boundaries, TLS validation, uncertain delivery, backup/restore, and human

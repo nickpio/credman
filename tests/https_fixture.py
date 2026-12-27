@@ -1,6 +1,5 @@
 """Loopback-only HTTPS test oracle. Never logs request headers or credentials."""
 import http.server
-import os
 from pathlib import Path
 import socket
 import ssl
