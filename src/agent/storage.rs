@@ -102,6 +102,40 @@ fn write_pair_temp(dir: &Dir, prefix: &str, old: &[u8], next: &[u8], access: Ope
     Ok(temp)
 }
 
+fn write_blob_temp(dir: &Dir, prefix: &str, bytes: &[u8], access: Open) -> std::io::Result<String> {
+    let temp = format!("{prefix}-{}.v2", Uuid::new_v4());
+    let written = (|| {
+        let mut file = open_file(dir, &temp, access)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    match written {
+        Ok(()) => Ok(temp),
+        Err(err) => {
+            let _ = unlink(dir, &temp);
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn admin_scope(app: &Application, admin: &AuthenticatedContext) -> Result<(), Error> {
+    if !admin.admin || app.tasks.values().any(|t| t.owner != admin.owner || t.workspace != admin.workspace)
+        || app.records.values().any(|r| r.owner != admin.owner || r.workspace != admin.workspace)
+    { Err(Error::Denied) } else { Ok(()) }
+}
+
+pub(super) fn revoke_authority_and_settle_deliveries(app: &mut Application, err: Error) -> Result<(), Error> {
+    app.revoked_tasks.extend(app.tasks.keys().copied());
+    for grant in app.grants.values_mut() { grant.revoked = true; }
+    for delivery in app.deliveries.values_mut().filter(|d| d.status.is_none()) {
+        delivery.status = Some(DeliveryStatus::Unknown);
+        if delivery.action != PrivateAction::Use {
+            app.records.get_mut(&delivery.record).ok_or(err)?.signup = SignupState::Unknown;
+        }
+    }
+    Ok(())
+}
+
 fn image_hash(bytes: &[u8]) -> [u8; 32] { Sha256::digest(bytes).into() }
 
 fn seal(app: &Application, key: &VaultKey, salt: &[u8; SALT_LEN], kdf: KdfParams) -> Result<Vec<u8>, Error> {
@@ -130,34 +164,82 @@ fn seal_version(plaintext: &[u8], key: &VaultKey, salt: &[u8; SALT_LEN], kdf: Kd
     Ok(header)
 }
 
-fn unseal(image: &[u8], mnemonic: &str) -> Result<(Application, VaultKey, [u8; SALT_LEN], KdfParams), Error> {
-    if image.len() > MAX_IMAGE { return Err(Error::InvalidStorage); }
-    let mut reader = Cursor::new(image);
-    fn array<const N: usize>(reader: &mut Cursor<&[u8]>) -> Result<[u8; N], Error> {
-        let mut bytes = [0; N];
-        reader.read_exact(&mut bytes).map_err(|_| Error::InvalidStorage)?;
-        Ok(bytes)
-    }
-    if &array::<8>(&mut reader)? != MAGIC { return Err(Error::InvalidStorage); }
-    let version = u32::from_be_bytes(array(&mut reader)?);
-    if version != HEADER_V2 && version != HEADER_V3 { return Err(Error::InvalidStorage); }
-    let kdf = KdfParams::validated(u32::from_be_bytes(array(&mut reader)?),
-        u32::from_be_bytes(array(&mut reader)?), u32::from_be_bytes(array(&mut reader)?)).map_err(|_| Error::InvalidStorage)?;
+pub(super) fn read_array<const N: usize>(reader: &mut Cursor<&[u8]>) -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes).map_err(|_| Error::InvalidStorage)?;
+    Ok(bytes)
+}
+
+pub(super) fn parse_kdf_ceiling(reader: &mut Cursor<&[u8]>) -> Result<KdfParams, Error> {
+    let kdf = KdfParams::validated(u32::from_be_bytes(read_array(reader)?),
+        u32::from_be_bytes(read_array(reader)?), u32::from_be_bytes(read_array(reader)?)).map_err(|_| Error::InvalidStorage)?;
     let ceiling = KdfParams::current();
     if kdf.m_kib > ceiling.m_kib || kdf.t_cost > ceiling.t_cost || kdf.p_cost > ceiling.p_cost {
         return Err(Error::InvalidStorage);
     }
-    let salt = array::<SALT_LEN>(&mut reader)?;
-    let header_len = usize::try_from(reader.position()).map_err(|_| Error::InvalidStorage)?;
-    let aad: &[u8] = if version == HEADER_V3 { &image[..header_len] } else { &[] };
-    let nonce = array::<NONCE_LEN>(&mut reader)?;
-    let length = u64::from_be_bytes(array(&mut reader)?);
+    Ok(kdf)
+}
+
+struct ImageHeader {
+    version: u32,
+    kdf: KdfParams,
+    salt: [u8; SALT_LEN],
+    aad_len: usize,
+    nonce: [u8; NONCE_LEN],
+    offset: usize,
+}
+
+fn parse_image_header(image: &[u8]) -> Result<ImageHeader, Error> {
+    if image.len() > MAX_IMAGE { return Err(Error::InvalidStorage); }
+    let mut reader = Cursor::new(image);
+    if &read_array::<8>(&mut reader)? != MAGIC { return Err(Error::InvalidStorage); }
+    let version = u32::from_be_bytes(read_array(&mut reader)?);
+    if version != HEADER_V2 && version != HEADER_V3 { return Err(Error::InvalidStorage); }
+    let kdf = parse_kdf_ceiling(&mut reader)?;
+    let salt = read_array::<SALT_LEN>(&mut reader)?;
+    let aad_len = usize::try_from(reader.position()).map_err(|_| Error::InvalidStorage)?;
+    let nonce = read_array::<NONCE_LEN>(&mut reader)?;
+    let length = u64::from_be_bytes(read_array(&mut reader)?);
     let offset = usize::try_from(reader.position()).map_err(|_| Error::InvalidStorage)?;
     if length != (image.len() - offset) as u64 { return Err(Error::InvalidStorage); }
-    let key = crypto::derive_key(mnemonic, &salt, &kdf).map_err(|_| Error::InvalidStorage)?;
-    let plaintext = crypto::decrypt(&key, &nonce, &image[offset..], aad).map_err(|_| Error::InvalidStorage)?;
-    let app = snapshot::decode(&plaintext)?;
-    Ok((app, key, salt, kdf))
+    Ok(ImageHeader { version, kdf, salt, aad_len, nonce, offset })
+}
+
+fn decrypt_image(image: &[u8], header: &ImageHeader, key: &VaultKey) -> Result<Application, Error> {
+    let aad: &[u8] = if header.version == HEADER_V3 { &image[..header.aad_len] } else { &[] };
+    let plaintext = crypto::decrypt(key, &header.nonce, &image[header.offset..], aad).map_err(|_| Error::InvalidStorage)?;
+    snapshot::decode(&plaintext)
+}
+
+fn unseal(image: &[u8], mnemonic: &str) -> Result<(Application, VaultKey, [u8; SALT_LEN], KdfParams), Error> {
+    let header = parse_image_header(image)?;
+    let key = crypto::derive_key(mnemonic, &header.salt, &header.kdf).map_err(|_| Error::InvalidStorage)?;
+    let app = decrypt_image(image, &header, &key)?;
+    Ok((app, key, header.salt, header.kdf))
+}
+
+/// Reuses one expensive Argon2id derivation across images sharing salt and KDF parameters.
+pub(super) struct KeyCache<'a> {
+    mnemonic: &'a str,
+    cached: Option<([u8; SALT_LEN], KdfParams, VaultKey)>,
+}
+
+impl<'a> KeyCache<'a> {
+    pub(super) fn new(mnemonic: &'a str) -> Self { Self { mnemonic, cached: None } }
+
+    pub(super) fn unseal(&mut self, image: &[u8]) -> Result<(Application, VaultKey, [u8; SALT_LEN], KdfParams), Error> {
+        let header = parse_image_header(image)?;
+        let key = match &self.cached {
+            Some((salt, kdf, cached)) if *salt == header.salt && *kdf == header.kdf => cached.clone(),
+            _ => {
+                let key = crypto::derive_key(self.mnemonic, &header.salt, &header.kdf).map_err(|_| Error::InvalidStorage)?;
+                self.cached = Some((header.salt, header.kdf, key.clone()));
+                key
+            }
+        };
+        let app = decrypt_image(image, &header, &key)?;
+        Ok((app, key, header.salt, header.kdf))
+    }
 }
 
 impl Store {
@@ -207,18 +289,11 @@ impl Store {
         let image = match seal_plaintext(plaintext, key, &salt, kdf) {
             Ok(bytes) => bytes, Err(_) => return Publication::NotPublished,
         };
-        let temp = format!("candidate-{}.v2", Uuid::new_v4());
         // Test-only read-only opening causes a real write failure, before intent/publication.
         let access = if self.fault(FaultPoint::TempWrite) { Open::CreateNewReadOnly } else { Open::CreateNew };
-        let written = (|| {
-            let mut file = open_file(&self.dir, &temp, access)?;
-            file.write_all(&image)?;
-            file.sync_all()
-        })();
-        if written.is_err() {
-            let _ = unlink(&self.dir, &temp);
+        let Ok(temp) = write_blob_temp(&self.dir, "candidate", &image, access) else {
             return Publication::NotPublished;
-        }
+        };
         // Both reconciliation images are encrypted. No plaintext sidecar, request body or key is written.
         let intent_access = if self.fault(FaultPoint::IntentWrite) { Open::CreateNewReadOnly } else { Open::CreateNew };
         let previous = self.current_image.as_deref().unwrap_or(&[]);
@@ -306,7 +381,7 @@ impl DurableVault {
 
     fn commit(&mut self, candidate: Application) -> Result<(), Error> {
         self.ready()?;
-        let clock_only = snapshot::clock_only_difference(&self.app, &candidate)?;
+        let clock_only = self.app.same_state_ignoring_clock(&candidate);
         // Rollback detection across a restart is coarse by up to CLOCK_PERSIST_INTERVAL.
         // The running owner still rejects a clock step behind its in-memory high-water immediately.
         if clock_only && !self.clock_persist_due(candidate.last_time) && candidate.clock_frozen == self.store.persisted_frozen {
@@ -324,7 +399,8 @@ impl DurableVault {
                 let mut expected = self.app.clone();
                 expected.last_time = last_time;
                 expected.clock_frozen = clock_frozen;
-                matches!(snapshot::uncounted(|| snapshot::clock_only_difference(&self.app, &expected)), Ok(true))
+                self.app.same_state_ignoring_clock(&expected)
+                    && expected.clock_frozen == self.app.clock_frozen
             });
             self.app.last_time = last_time;
             return Ok(());
@@ -384,7 +460,7 @@ impl DurableVault {
     /// Re-encrypt the sealed image under a new 12-word seed and a fresh salt. Publication is the normal intent gate.
     pub(crate) fn rekey(&mut self, admin: &AuthenticatedContext, new_mnemonic: &str) -> Result<(), Error> {
         self.ready()?;
-        backup::admin_scope(&self.app, admin)?;
+        admin_scope(&self.app, admin)?;
         crypto::validate_mnemonic(new_mnemonic).map_err(|_| Error::Invalid)?;
         let previous = self.store.current_image.clone().ok_or(Error::InvalidStorage)?;
         let mut candidate = self.app.clone();

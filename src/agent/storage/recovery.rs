@@ -16,12 +16,6 @@ fn read_gate(dir: &Dir, name: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
     Ok((bytes[24..24 + old_len].to_vec(), bytes[24 + old_len..].to_vec()))
 }
 
-fn equal<T: Serialize>(a: &T, b: &T) -> Result<bool, Error> {
-    let left = Zeroizing::new(serde_json::to_vec(a).map_err(|_| Error::RecoveryRequired)?);
-    let right = Zeroizing::new(serde_json::to_vec(b).map_err(|_| Error::RecoveryRequired)?);
-    Ok(*left == *right)
-}
-
 fn referenced_task(app: &Application, id: Uuid) -> bool {
     app.records.values().any(|record| record.task == id)
         || app.grants.values().any(|grant| grant.issuer_task == id)
@@ -38,7 +32,7 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
     }
     for (id, task) in &old.tasks {
         if let Some(retained) = next.tasks.get(id) {
-            if !equal(task, retained)? { return Err(Error::RecoveryRequired); }
+            if task != retained { return Err(Error::RecoveryRequired); }
         } else {
             let expired = next.last_time.or(old.last_time).is_some_and(|now| task.expires_at <= now);
             if (!expired && !old.revoked_tasks.contains(id)) || referenced_task(next, *id) {
@@ -53,7 +47,7 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
                 || r.secret_version > n.secret_version || (r.deleted && !n.deleted)
                 || r.restored != n.restored
                 || (r.revision == n.revision && (r.secret_version != n.secret_version || r.deleted != n.deleted
-                    || !equal(&r.values, &n.values)?))
+                    || r.values != n.values))
             { return Err(Error::RecoveryRequired); }
         } else if !r.deleted || next.grants.values().any(|grant| grant.record == *id)
             || next.deliveries.values().any(|delivery| delivery.record == *id)
@@ -63,7 +57,7 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
     for (id, g) in &old.grants {
         if let Some(n) = next.grants.get(id) {
             if g.record != n.record || g.version != n.version || g.issuer_task != n.issuer_task || g.admin_issued != n.admin_issued
-                || (g.revoked && !n.revoked) || !equal(&g.spec, &n.spec)? { return Err(Error::RecoveryRequired); }
+                || (g.revoked && !n.revoked) || g.spec != n.spec { return Err(Error::RecoveryRequired); }
         } else {
             let expired = next.last_time.or(old.last_time).is_some_and(|now| g.spec.expires_at <= now);
             if (!g.revoked && !expired) || next.requests.values().any(|cached| cached.result.grant == Some(*id)) {
@@ -73,7 +67,7 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
     }
     for (key, cached) in &old.requests {
         if let Some(retained) = next.requests.get(key) {
-            if !equal(cached, retained)? { return Err(Error::RecoveryRequired); }
+            if cached != retained { return Err(Error::RecoveryRequired); }
         } else {
             let through = next.baselines.get(&cached.result.record).map(|base| base.through).unwrap_or(0);
             let old_revision = old.records.get(&cached.result.record).map(|record| record.revision).unwrap_or(0);
@@ -87,7 +81,7 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
         if let Some(n) = next.deliveries.get(id) {
             let mut expected = d.clone();
             if d.status.is_none() { expected.status = n.status; expected.dispatched = n.dispatched; }
-            if !equal(&expected, n)? { return Err(Error::RecoveryRequired); }
+            if expected != *n { return Err(Error::RecoveryRequired); }
         } else if d.status.is_none()
             || d.action == PrivateAction::Register && d.dispatched && next.records.contains_key(&d.record)
                 && !next.baselines.get(&d.record).is_some_and(|base| base.registration_dispatched)
@@ -109,24 +103,11 @@ fn transition(old: &Application, next: &Application) -> Result<(), Error> {
 
 fn sanitize(app: &mut Application, now: Time) -> Result<(), Error> {
     app.generation = app.generation.checked_add(1).ok_or(Error::RecoveryRequired)?;
-    app.revoked_tasks.extend(app.tasks.keys().copied());
-    for grant in app.grants.values_mut() { grant.revoked = true; }
-    for d in app.deliveries.values_mut().filter(|d| d.status.is_none()) {
-        d.status = Some(DeliveryStatus::Unknown);
-        if d.action != PrivateAction::Use {
-            app.records.get_mut(&d.record).ok_or(Error::RecoveryRequired)?.signup = SignupState::Unknown;
-        }
-    }
+    revoke_authority_and_settle_deliveries(app, Error::RecoveryRequired)?;
     app.clock_frozen = false;
     app.last_time = Some(now);
     app.predecessor = None;
     snapshot::validate(app).map_err(|_| Error::RecoveryRequired)
-}
-
-fn scope(app: &Application, ctx: &AuthenticatedContext) -> Result<(), Error> {
-    if !ctx.admin || app.tasks.values().any(|t| t.owner != ctx.owner || t.workspace != ctx.workspace)
-        || app.records.values().any(|r| r.owner != ctx.owner || r.workspace != ctx.workspace)
-    { Err(Error::Denied) } else { Ok(()) }
 }
 
 fn empty_initial(app: &Application) -> bool {
@@ -142,21 +123,21 @@ fn safe_initial_publication(app: &Application) -> bool {
         && app.deliveries.values().all(|attempt| attempt.status.is_some()))
 }
 
-fn absent_initial_image(dir: &Dir, mnemonic: &str) -> Result<Vec<u8>, Error> {
+fn absent_initial_image(dir: &Dir, keys: &mut KeyCache<'_>) -> Result<Vec<u8>, Error> {
     let (previous, candidate) = read_gate(dir, PENDING)?;
     if !previous.is_empty() { return Err(Error::RecoveryRequired); }
-    let (app, _, _, _) = unseal(&candidate, mnemonic).map_err(|_| Error::RecoveryRequired)?;
+    let (app, _, _, _) = keys.unseal(&candidate).map_err(|_| Error::RecoveryRequired)?;
     if !safe_initial_publication(&app) { return Err(Error::RecoveryRequired); }
     Ok(candidate)
 }
 
-fn validate_pending(dir: &Dir, mnemonic: &str, visible: &[u8]) -> Result<(), Error> {
+fn validate_pending(dir: &Dir, keys: &mut KeyCache<'_>, visible: &[u8]) -> Result<(), Error> {
     let (old, next) = read_gate(dir, PENDING)?;
-    let (candidate, _, salt, kdf) = unseal(&next, mnemonic).map_err(|_| Error::RecoveryRequired)?;
+    let (candidate, _, salt, kdf) = keys.unseal(&next).map_err(|_| Error::RecoveryRequired)?;
     if old.is_empty() {
         if !safe_initial_publication(&candidate) { return Err(Error::RecoveryRequired); }
     } else {
-        match unseal(&old, mnemonic) {
+        match keys.unseal(&old) {
             Ok((previous, _, old_salt, old_kdf)) => {
                 if salt != old_salt || kdf != old_kdf {
                     let hash: [u8; 32] = Sha256::digest(&old).into();
@@ -176,25 +157,17 @@ fn validate_pending(dir: &Dir, mnemonic: &str, visible: &[u8]) -> Result<(), Err
 }
 
 /// Install a re-keyed image when the visible file still decrypts only with the previous seed.
-fn adopt_rekeyed(dir: &Dir, mnemonic: &str, admin: &AuthenticatedContext, visible: &[u8]) -> Result<(), Error> {
+fn adopt_rekeyed(dir: &Dir, keys: &mut KeyCache<'_>, admin: &AuthenticatedContext, visible: &[u8]) -> Result<(), Error> {
     if !gate_exists(dir, PENDING)? { return Err(Error::RecoveryRequired); }
     let (old, next) = read_gate(dir, PENDING)?;
     if visible != old.as_slice() && visible != next.as_slice() { return Err(Error::RecoveryRequired); }
-    let (app, _, _, _) = unseal(&next, mnemonic).map_err(|_| Error::RecoveryRequired)?;
-    scope(&app, admin)?;
+    let (app, _, _, _) = keys.unseal(&next).map_err(|_| Error::RecoveryRequired)?;
+    admin_scope(&app, admin)?;
     let hash: [u8; 32] = Sha256::digest(&old).into();
     if app.predecessor != Some(hash) { return Err(Error::RecoveryRequired); }
     if visible == next.as_slice() { return Ok(()); }
-    let temp = format!("rekey-adopt-{}.v2", Uuid::new_v4());
-    let written = (|| {
-        let mut file = open_file(dir, &temp, Open::CreateNew)?;
-        file.write_all(&next)?;
-        file.sync_all()
-    })();
-    if written.is_err() {
-        let _ = unlink(dir, &temp);
-        return Err(Error::RecoveryRequired);
-    }
+    let temp = write_blob_temp(dir, "rekey-adopt", &next, Open::CreateNew)
+        .map_err(|_| Error::RecoveryRequired)?;
     rename(dir, &temp, STATE, false).map_err(|_| Error::RecoveryRequired)?;
     dir.sync().map_err(|_| Error::RecoveryRequired)
 }
@@ -220,55 +193,49 @@ impl DurableVault {
 pub(super) fn recover_at(path: &Path, mnemonic: &str, admin: &AuthenticatedContext,
     clock: &mut impl FnMut() -> Time, fault: Option<FaultPoint>) -> Result<DurableVault, Error> {
     if !admin.admin { return Err(Error::Denied); }
+    let mut keys = KeyCache::new(mnemonic);
     let (dir, lock) = Store::acquire_recovery(path)?;
     let mut on_disk = read_image(&dir, STATE)?;
     if let Some(image) = on_disk.as_ref() {
-        if unseal(image, mnemonic).is_err() {
-            adopt_rekeyed(&dir, mnemonic, admin, image)?;
+        if keys.unseal(image).is_err() {
+            adopt_rekeyed(&dir, &mut keys, admin, image)?;
             on_disk = read_image(&dir, STATE)?;
         }
     }
     let missing_state = on_disk.is_none();
     // Initial copies must already carry revoked authority and registration-blocked records.
-    let visible = match on_disk { Some(image) => image, None => absent_initial_image(&dir, mnemonic)? };
-    let (mut app, key, salt, kdf) = unseal(&visible, mnemonic).map_err(|_| Error::RecoveryRequired)?;
-    scope(&app, admin)?;
+    let visible = match on_disk { Some(image) => image, None => absent_initial_image(&dir, &mut keys)? };
+    let (mut app, key, salt, kdf) = keys.unseal(&visible).map_err(|_| Error::RecoveryRequired)?;
+    admin_scope(&app, admin)?;
     let plan_exists = gate_exists(&dir, RECOVERY)?;
     let has_pending = gate_exists(&dir, PENDING)?;
     let image;
     if plan_exists {
         let (base, planned) = read_gate(&dir, RECOVERY)?;
-        let (previous, _, base_salt, base_kdf) = unseal(&base, mnemonic).map_err(|_| Error::RecoveryRequired)?;
-        let (target, _, target_salt, target_kdf) = unseal(&planned, mnemonic).map_err(|_| Error::RecoveryRequired)?;
-        scope(&previous, admin)?; scope(&target, admin)?;
+        let (previous, _, base_salt, base_kdf) = keys.unseal(&base).map_err(|_| Error::RecoveryRequired)?;
+        let (target, _, target_salt, target_kdf) = keys.unseal(&planned).map_err(|_| Error::RecoveryRequired)?;
+        admin_scope(&previous, admin)?; admin_scope(&target, admin)?;
         if salt != base_salt || salt != target_salt || kdf != base_kdf || kdf != target_kdf
             || (visible != base && visible != planned) { return Err(Error::RecoveryRequired); }
         let mut expected = previous;
         sanitize(&mut expected, target.last_time.ok_or(Error::RecoveryRequired)?)?;
-        if !equal(&*snapshot::encode(&expected)?, &*snapshot::encode(&target)?)? { return Err(Error::RecoveryRequired); }
-        if has_pending { validate_pending(&dir, mnemonic, &base)?; }
+        if expected.generation != target.generation || expected.last_time != target.last_time
+            || !expected.same_state_ignoring_clock(&target) { return Err(Error::RecoveryRequired); }
+        if has_pending { validate_pending(&dir, &mut keys, &base)?; }
         app = target;
         image = planned;
     } else {
         if !has_pending && !app.clock_frozen && !app.deliveries.values().any(|d| d.status.is_none()) {
             return Err(Error::Invalid);
         }
-        if has_pending { validate_pending(&dir, mnemonic, &visible)?; }
+        if has_pending { validate_pending(&dir, &mut keys, &visible)?; }
         sanitize(&mut app, clock())?;
         image = seal(&app, &key, &salt, kdf)?;
         // Publish the recovery gate durably before replacing state or clearing the original gate.
         write_pair(&dir, RECOVERY, &visible, &image)?;
     }
-    let temp = format!("recovered-{}.v2", Uuid::new_v4());
-    let written = (|| {
-        let mut file = open_file(&dir, &temp, Open::CreateNew)?;
-        file.write_all(&image)?;
-        file.sync_all()
-    })();
-    if written.is_err() {
-        let _ = unlink(&dir, &temp);
-        return Err(Error::RecoveryRequired);
-    }
+    let temp = write_blob_temp(&dir, "recovered", &image, Open::CreateNew)
+        .map_err(|_| Error::RecoveryRequired)?;
     if fault == Some(FaultPoint::RecoveryBeforeRename) { return Err(Error::RecoveryRequired); }
     rename(&dir, &temp, STATE, missing_state).map_err(|_| Error::RecoveryRequired)?;
     if fault == Some(FaultPoint::RecoveryAfterRename) { return Err(Error::RecoveryRequired); }

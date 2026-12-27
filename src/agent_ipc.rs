@@ -1,6 +1,5 @@
 //! Framing only. The trusted launcher supplies the binding; JSON never authenticates it.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
 use std::net::Shutdown;
@@ -8,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
-use zeroize::Zeroizing;
+use std::ops::{Deref, DerefMut};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::platform::{self, Stream};
 
@@ -37,6 +37,37 @@ impl fmt::Display for ChannelError {
 }
 
 impl std::error::Error for ChannelError {}
+
+pub(crate) fn zeroize_value(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(values) => values.iter_mut().for_each(zeroize_value),
+        Value::Object(values) => values.values_mut().for_each(zeroize_value),
+        _ => {}
+    }
+}
+
+/// A JSON value whose strings are zeroized on drop, for values that may carry secrets.
+pub(crate) struct ZeroizingValue(pub(crate) Value);
+
+impl Drop for ZeroizingValue {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.0);
+    }
+}
+
+impl Deref for ZeroizingValue {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingValue {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+}
 
 pub(crate) struct PartialFrame {
     header: [u8; 4],
@@ -91,17 +122,25 @@ impl fmt::Debug for FramedChannel {
     }
 }
 
+fn validate_timeouts(read_timeout: Duration, write_timeout: Duration) -> Result<(), ChannelError> {
+    let now = Instant::now();
+    if read_timeout.is_zero()
+        || write_timeout.is_zero()
+        || now.checked_add(read_timeout).is_none()
+        || now.checked_add(write_timeout).is_none()
+    {
+        return Err(ChannelError::InvalidConfiguration);
+    }
+    Ok(())
+}
+
 impl FramedChannel {
     pub fn new(
         stream: Stream,
         read_timeout: Duration,
         write_timeout: Duration,
     ) -> Result<Self, ChannelError> {
-        if read_timeout.is_zero()
-            || write_timeout.is_zero()
-            || Instant::now().checked_add(read_timeout).is_none()
-            || Instant::now().checked_add(write_timeout).is_none()
-        {
+        if validate_timeouts(read_timeout, write_timeout).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(ChannelError::InvalidConfiguration);
         }
@@ -113,9 +152,29 @@ impl FramedChannel {
         Ok(Self { stream, read_timeout, write_timeout, poisoned: false })
     }
 
+    pub(crate) fn set_timeouts(&mut self, read_timeout: Duration, write_timeout: Duration) -> Result<(), ChannelError> {
+        if self.poisoned {
+            return Err(ChannelError::Poisoned);
+        }
+        validate_timeouts(read_timeout, write_timeout)?;
+        self.read_timeout = read_timeout;
+        self.write_timeout = write_timeout;
+        Ok(())
+    }
+
     #[cfg(all(test, unix))]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
     }
 
     fn fail<T>(&mut self, error: ChannelError) -> Result<T, ChannelError> {
@@ -224,9 +283,9 @@ impl FramedChannel {
             return Err(ChannelError::Poisoned);
         }
         let result = (|| {
-            // Validate depth before serialization, which itself recursively walks Value.
-            validate_depth(value, 0)?;
-            let mut buffer = FrameBuffer(Zeroizing::new(Vec::new()));
+            // Pre-measure first so the plaintext buffer allocates once at its exact size.
+            let size = serialized_len(value)?;
+            let mut buffer = FrameBuffer(Zeroizing::new(Vec::with_capacity(size)));
             serde_json::to_writer(&mut buffer, value).map_err(|_| ChannelError::InvalidFrame)?;
             let bytes = buffer.0;
             if bytes.is_empty() {
@@ -252,8 +311,7 @@ impl Drop for FramedChannel {
 
 struct FrameBuffer(Zeroizing<Vec<u8>>);
 
-/// Preflight locally generated output without allocating or touching a live channel.
-pub(crate) fn fits_frame(value: &Value) -> bool {
+fn serialized_len(value: &Value) -> Result<usize, ChannelError> {
     struct Size(usize);
     impl Write for Size {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -265,7 +323,15 @@ pub(crate) fn fits_frame(value: &Value) -> bool {
         }
         fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
-    validate_depth(value, 0).is_ok() && serde_json::to_writer(&mut Size(0), value).is_ok()
+    validate_depth(value, 0)?;
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value).map_err(|_| ChannelError::InvalidFrame)?;
+    Ok(size.0)
+}
+
+/// Preflight locally generated output without allocating or touching a live channel.
+pub(crate) fn fits_frame(value: &Value) -> bool {
+    serialized_len(value).is_ok()
 }
 
 impl Write for FrameBuffer {
@@ -368,10 +434,9 @@ impl<'de> Visitor<'de> for JsonSeed {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         if self.0 >= MAX_NESTING { return Err(de::Error::custom("nesting limit")); }
-        let mut keys = HashSet::new();
         let mut values = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !keys.insert(key.clone()) { return Err(de::Error::custom("duplicate key")); }
+            if values.contains_key(&key) { return Err(de::Error::custom("duplicate key")); }
             let value = map.next_value_seed(JsonSeed(self.0 + 1))?;
             values.insert(key, value);
         }
@@ -535,6 +600,64 @@ mod tests {
         for _ in 0..=MAX_NESTING { value = Value::Array(vec![value]); }
         assert_eq!(sender.send(&value), Err(ChannelError::InvalidFrame));
         assert!(sender.is_poisoned());
+    }
+
+    #[test]
+    fn set_timeouts_valid_invalid_and_poisoned() {
+        let (mut channel, mut peer) = channel();
+        channel.set_timeouts(Duration::from_secs(2), Duration::from_secs(3)).unwrap();
+        assert_eq!(channel.read_timeout(), Duration::from_secs(2));
+        assert_eq!(channel.write_timeout(), Duration::from_secs(3));
+        for (read, write) in [
+            (Duration::ZERO, Duration::from_secs(1)),
+            (Duration::from_secs(1), Duration::ZERO),
+            (Duration::MAX, Duration::from_secs(1)),
+            (Duration::from_secs(1), Duration::MAX),
+        ] {
+            assert_eq!(channel.set_timeouts(read, write), Err(ChannelError::InvalidConfiguration));
+            assert_eq!(channel.read_timeout(), Duration::from_secs(2));
+            assert_eq!(channel.write_timeout(), Duration::from_secs(3));
+        }
+        raw(&mut peer, b"{]");
+        assert_eq!(channel.receive(), Err(ChannelError::InvalidFrame));
+        assert!(channel.is_poisoned());
+        assert_eq!(channel.set_timeouts(Duration::from_secs(1), Duration::from_secs(1)), Err(ChannelError::Poisoned));
+        assert_eq!(channel.read_timeout(), Duration::from_secs(2));
+        assert_eq!(channel.write_timeout(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn zeroize_value_clears_nested_strings_and_preserves_shape() {
+        let mut value = json!({"token": "synthetic-secret", "items": ["a-secret", 7, {"deep": "another-secret"}], "ok": true});
+        zeroize_value(&mut value);
+        let encoded = serde_json::to_string(&value).unwrap();
+        for marker in ["synthetic-secret", "a-secret", "another-secret"] {
+            assert!(!encoded.contains(marker), "{encoded}");
+        }
+        assert_eq!(value["items"][1], json!(7));
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["token"].as_str().unwrap().len(), 0);
+        assert_eq!(value["items"][2]["deep"].as_str().unwrap().len(), 0);
+
+        let wrapped = ZeroizingValue(json!({"password": "wrapped-secret"}));
+        assert_eq!(wrapped["password"], json!("wrapped-secret"));
+        assert_eq!(serde_json::to_string(&*wrapped).unwrap(), r#"{"password":"wrapped-secret"}"#);
+    }
+
+    #[test]
+    fn send_uses_exact_serialized_length_for_boundary_sizing() {
+        for value in [json!(null), json!("x\u{1}y"), json!({"a": [1, 2, "three"]}), json!("x".repeat(1024))] {
+            assert_eq!(serialized_len(&value).unwrap(), serde_json::to_vec(&value).unwrap().len());
+            assert!(fits_frame(&value));
+        }
+        let over = json!("x".repeat(MAX_FRAME_BYTES));
+        assert_eq!(serialized_len(&over), Err(ChannelError::InvalidFrame));
+        assert!(!fits_frame(&over));
+        let (mut sender, peer) = channel();
+        let mut receiver = FramedChannel::new(peer, Duration::from_secs(1), Duration::from_secs(1)).unwrap();
+        let exact = json!("x".repeat(MAX_FRAME_BYTES - 2));
+        sender.send(&exact).unwrap();
+        assert_eq!(receiver.receive().unwrap(), exact);
     }
 
     #[test]

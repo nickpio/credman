@@ -9,16 +9,20 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::agent::{AuditEvent, AuthenticatedContext, CredentialKind, DurableVault, Error, Field, Fields,
+use crate::agent::{generation_fields, AuditEvent, AuthenticatedContext, CredentialKind, DurableVault, Error, Fields,
     GenerationPolicy, Mutation, Permission, PrivateAction, PrivateUse, SecretInput, TaskApproval};
+#[cfg(test)]
+use crate::agent::Field;
 use crate::agent_https::{Destination, PreparedHttps};
-use crate::agent_ipc::{fits_frame, strict_json, FramedChannel, PartialFrame};
+use crate::agent_ipc::{fits_frame, strict_json, FramedChannel, PartialFrame, ZeroizingValue};
 use crate::agent_bridge::{check_uid, Listener, Sessions};
 use crate::platform::{self, Descriptor, Interest, Pollable, Stream};
 
 pub(crate) const MIN_LIFETIME_SECS: u64 = 60;
 pub(crate) const MAX_LIFETIME_SECS: u64 = 86_400;
 pub(crate) const DEFAULT_LIFETIME_SECS: u64 = 300;
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn default_lifetime() -> u64 { DEFAULT_LIFETIME_SECS }
 
@@ -83,13 +87,9 @@ impl WorkRequest {
                 Mutation::Share { grant, .. } if grant.permissions.contains(&Permission::SecretRead) => Err(Error::Denied),
                 _ => Ok(()),
             },
-            Self::Metadata { fields, .. } if fields.iter().any(|field| matches!(field, Field::Password | Field::ApiKey)) => Err(Error::Denied),
+            Self::Metadata { fields, .. } if fields.iter().any(|field| field.is_secret()) => Err(Error::Denied),
             Self::Generate { policy, .. } if policy.is_some_and(|policy| !policy.valid()) => Err(Error::Invalid),
-            Self::Generate { kind, username, .. } => match (kind, username.as_deref()) {
-                (CredentialKind::Login, Some(name)) if !name.is_empty() && name.len() <= 2048 => Ok(()),
-                (CredentialKind::ApiKey, None) => Ok(()),
-                _ => Err(Error::Invalid),
-            },
+            Self::Generate { kind, username, .. } => generation_fields(*kind, username.as_deref()).map(|_| ()),
             Self::Use { usage, .. } if usage.action != PrivateAction::Use => Err(Error::InteractionRequired),
             _ => Ok(()),
         }
@@ -141,7 +141,7 @@ struct PendingAdmission {
 }
 
 fn now() -> i64 { Utc::now().timestamp() }
-fn identifier(value: &str) -> bool { !value.is_empty() && value.len() <= 2048 }
+fn identifier(value: &str) -> bool { !value.trim().is_empty() && value.len() <= 2048 }
 fn failure(error: Error) -> Value { json!({"ok": false, "error": error.to_string()}) }
 fn serving(now: Instant, deadline: Instant, last_request: Instant, idle: Option<Duration>) -> bool {
     now < deadline && idle.is_none_or(|limit| now.saturating_duration_since(last_request) < limit)
@@ -187,6 +187,11 @@ pub(crate) fn read_fd(fd: Descriptor, limit: usize) -> Result<Zeroizing<Vec<u8>>
     platform::read_descriptor(fd, limit).map_err(|_| Error::Invalid)
 }
 
+pub(crate) fn read_secret_text(fd: Descriptor) -> Result<Zeroizing<String>, Error> {
+    let mut bytes = read_fd(fd, 4096)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).map(Zeroizing::new).map_err(|_| Error::Invalid)
+}
+
 pub(crate) fn close_unlisted(keep: &BTreeSet<Descriptor>) -> Result<(), Error> {
     platform::close_unlisted(keep).map_err(|_| Error::Invalid)
 }
@@ -199,10 +204,14 @@ fn distinct_sockets(fds: impl Iterator<Item = Descriptor>) -> Result<(), Error> 
     platform::distinct_sockets(fds).map_err(|_| Error::Invalid)
 }
 
+fn reject_socket_alias(fd: Descriptor, others: &[Descriptor]) -> Result<(), Error> {
+    platform::reject_socket_alias(fd, others).map_err(|_| Error::Invalid)
+}
+
 fn peer(fd: Descriptor, context: AuthenticatedContext, admin: bool) -> Result<Peer, Error> {
     let stream = socket(fd)?;
     let raw = Pollable::of(&stream);
-    let channel = FramedChannel::new(stream, Duration::from_secs(5), Duration::from_secs(5))
+    let channel = FramedChannel::new(stream, PEER_TIMEOUT, PEER_TIMEOUT)
         .map_err(|_| Error::Invalid)?;
     Ok(Peer { fd: raw, channel, partial: PartialFrame::new(), context, session: None, admin, active: true })
 }
@@ -311,6 +320,9 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
         open_fd(fd)?;
         if !keep.insert(fd) { return Err(Error::Invalid); }
     }
+    // Text inputs must never be sockets or aliases of each other or the admin socket.
+    reject_socket_alias(options.config_fd, &[options.admin_fd, options.seed_fd])?;
+    reject_socket_alias(options.seed_fd, &[options.admin_fd, options.config_fd])?;
     let config_bytes = read_fd(options.config_fd, 65536)?;
     let config: SupervisorConfig = serde_json::from_value(strict_json(&config_bytes).map_err(|_| Error::Invalid)?)
         .map_err(|_| Error::Invalid)?;
@@ -333,6 +345,10 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
         }
     }
     distinct_sockets(std::iter::once(options.admin_fd).chain(config.peers.iter().map(|p| p.fd)))?;
+    let socket_fds: Vec<Descriptor> = std::iter::once(options.admin_fd)
+        .chain(config.peers.iter().map(|p| p.fd)).collect();
+    reject_socket_alias(options.seed_fd, &socket_fds)?;
+    reject_socket_alias(options.config_fd, &socket_fds)?;
     close_unlisted(&keep)?;
     let listener = options.bridge_socket.as_ref().map(|path| Listener::bind(path)).transpose()?;
     let session_admin = config.admin_principal.clone();
@@ -342,19 +358,46 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
         let ctx = AuthenticatedContext::from_authenticated_peer(config.owner.clone(), p.principal, config.workspace.clone());
         peers.push(peer(p.fd, ctx, false)?);
     }
-    let seed_bytes = read_fd(options.seed_fd, 4096)?;
-    let seed = Zeroizing::new(std::str::from_utf8(&seed_bytes).map_err(|_| Error::Invalid)?.to_owned());
-    let mut owner = if options.create { DurableVault::create(&options.directory, &seed)? }
+    let seed = read_secret_text(options.seed_fd)?;
+    let owner = if options.create { DurableVault::create(&options.directory, &seed)? }
         else { DurableVault::open(&options.directory, &seed)? };
     drop(seed);
-    drop(seed_bytes);
     let deadline = Instant::now().checked_add(Duration::from_secs(lifetime)).ok_or(Error::Invalid)?;
     let session_clock_start = owner.session_clock(now()).unwrap_or_else(|_| now());
     let session_deadline = session_clock_start.checked_add(i64::try_from(lifetime).map_err(|_| Error::Invalid)?).ok_or(Error::Invalid)?;
-    let mut sessions = Sessions::new(config.owner, config.workspace, session_admin, options.bridge_socket, session_deadline);
-    let idle = idle_secs.map(Duration::from_secs);
-    let mut last_request = Instant::now();
-    let mut pending: Vec<PendingAdmission> = Vec::new();
+    let sessions = Sessions::new(config.owner, config.workspace, session_admin, options.bridge_socket, session_deadline);
+    let broker = Broker {
+        owner,
+        sessions,
+        peers,
+        pending: Vec::new(),
+        listener,
+        destinations: config.destinations,
+        deadline,
+        last_request: Instant::now(),
+        idle: idle_secs.map(Duration::from_secs),
+    };
+    broker.serve()
+}
+
+struct Broker {
+    owner: DurableVault,
+    sessions: Sessions,
+    peers: Vec<Peer>,
+    pending: Vec<PendingAdmission>,
+    listener: Option<Listener>,
+    destinations: Vec<Destination>,
+    deadline: Instant,
+    last_request: Instant,
+    idle: Option<Duration>,
+}
+
+impl Broker {
+    fn serve(self) -> Result<(), Error> {
+        let Broker {
+            mut owner, mut sessions, mut peers, mut pending,
+            listener, destinations, deadline, mut last_request, idle,
+        } = self;
     loop {
         let loop_now = Instant::now();
         if !serving(loop_now, deadline, last_request, idle) { return Ok(()); }
@@ -422,25 +465,27 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
                 }
             };
             if Instant::now() >= deadline { return Ok(()); }
+            let value = ZeroizingValue(value);
             let ctx = &p.context;
             let result = if p.admin {
-                AdminRequest::parse(value)
-                    .and_then(|r| admin(&mut owner, ctx, r, &mut sessions, &config.destinations, deadline))
+                AdminRequest::parse((*value).clone())
+                    .and_then(|r| admin(&mut owner, ctx, r, &mut sessions, &destinations, deadline))
             } else {
                 match owner.enforce_session_clock(now()) {
                     Err(clock_err) => Err(clock_err),
-                    Ok(effective) => serde_json::from_value::<WorkRequest>(value).map_err(|_| Error::Invalid)
+                    Ok(effective) => serde_json::from_value::<WorkRequest>((*value).clone()).map_err(|_| Error::Invalid)
                         .and_then(|r| {
                             if p.session.is_some_and(|id| !sessions.permits(id, r.task(), effective)) {
                                 return Err(Error::Denied);
                             }
-                            work(&mut owner, ctx, r, &config.destinations)
+                            work(&mut owner, ctx, r, &destinations)
                         }).map(|v| (v, false)),
                 }
             };
             let (response, stop) = result.unwrap_or_else(|error| (failure(error), false));
             // Local response rejection must not poison an otherwise healthy capability.
             let response = if fits_frame(&response) { response } else { failure(Error::Capacity) };
+            let response = ZeroizingValue(response);
             if p.channel.send(&response).is_err() {
                 p.active = false;
                 if p.admin && !stop { return Err(Error::InteractionRequired); }
@@ -465,10 +510,14 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
                     }
                 }
                 Ok(Some(value)) => {
-                    match owner.session_clock(now()) {
+                    match owner.enforce_session_clock(now()) {
                         Ok(effective) => {
-                            if let Ok((id, context, channel)) = sessions.complete_admit(entry.channel, value, effective) {
+                            if let Ok((id, context, mut channel)) = sessions.complete_admit(entry.channel, value, effective) {
                                 last_request = Instant::now();
+                                if channel.set_timeouts(PEER_TIMEOUT, PEER_TIMEOUT).is_err() {
+                                    sessions.revoke(id);
+                                    continue;
+                                }
                                 peers.push(Peer {
                                     fd: entry.fd,
                                     channel,
@@ -497,19 +546,19 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
                         let fd = Pollable::of(&stream);
                         if platform::claim_stream(&stream).is_err()
                             || check_uid(&stream).is_err()
-                            || owner.session_clock(now()).is_err()
+                            || owner.enforce_session_clock(now()).is_err()
                         {
                             drop(stream);
                             continue;
                         }
                         let Ok(channel) = FramedChannel::new(
                             stream,
-                            Duration::from_secs(1),
-                            Duration::from_secs(1),
+                            ADMISSION_TIMEOUT,
+                            ADMISSION_TIMEOUT,
                         ) else {
                             continue;
                         };
-                        let Some(entry_deadline) = Instant::now().checked_add(Duration::from_secs(1)) else {
+                        let Some(entry_deadline) = Instant::now().checked_add(ADMISSION_TIMEOUT) else {
                             continue;
                         };
                         pending.push(PendingAdmission {
@@ -524,6 +573,7 @@ pub(crate) fn run(options: RunOptions) -> Result<(), Error> {
                 }
             }
         }
+    }
     }
 }
 
@@ -609,6 +659,17 @@ mod tests {
             assert!(AdminRequest::parse(forged).is_err());
         }
         assert!(AdminRequest::parse(json!({"op":"read_secret","task":id,"record":id,"fields":["ApiKey"],"mutation":{}})).is_err());
+    }
+
+    #[test]
+    fn identifiers_reject_whitespace_only_values() {
+        for bad in ["", " ", "   ", "\t\n", " \u{a0}"] {
+            assert!(!identifier(bad), "{bad:?}");
+        }
+        assert!(identifier("agent"));
+        assert!(identifier(" padded "));
+        assert!(identifier(&"a".repeat(2048)));
+        assert!(!identifier(&"a".repeat(2049)));
     }
 
     fn base_config() -> Value {
@@ -720,6 +781,168 @@ mod tests {
         assert_eq!(tail["total"], 60);
         assert_eq!(tail["has_more"], false);
         assert!(tail["events"].as_array().unwrap().is_empty());
+    }
+
+    struct SpawnedBroker {
+        handle: std::thread::JoinHandle<Result<(), Error>>,
+        admin: FramedChannel,
+        socket_path: PathBuf,
+        task_id: Uuid,
+        dir: tempfile::TempDir,
+        issued: Option<Value>,
+    }
+
+    fn spawn_broker(approve_at: i64, preissue: bool) -> SpawnedBroker {
+        let dir = platform::fixture::private_directory();
+        let seed = crate::crypto::generate_mnemonic().unwrap();
+        let mut owner = DurableVault::create(dir.path(), &seed).unwrap();
+        let admin_ctx = AuthenticatedContext::from_authenticated_admin(
+            "owner".into(), "human".into(), "project".into());
+        let task = TaskApproval {
+            id: Uuid::new_v4(),
+            owner: "owner".into(),
+            principal: "agent".into(),
+            workspace: "project".into(),
+            service: "svc".into(),
+            origin: "https://svc.example.invalid".into(),
+            fields: [Field::Label, Field::Username, Field::Password, Field::ApiKey].into_iter().collect(),
+            permissions: [Permission::MetadataRead, Permission::SecretWrite].into_iter().collect(),
+            destinations: BTreeSet::new(),
+            expires_at: approve_at + 3600,
+            share: None,
+        };
+        let task_id = task.id;
+        owner.approve_task(&admin_ctx, task, approve_at).unwrap();
+        let socket_path = dir.path().join("bridge.sock");
+        let listener = Listener::bind(&socket_path).unwrap();
+        let (broker_end, client_end) = platform::fixture::stream_pair();
+        let admin_peer = Peer {
+            fd: Pollable::of(&broker_end),
+            channel: FramedChannel::new(broker_end, PEER_TIMEOUT, PEER_TIMEOUT).unwrap(),
+            partial: PartialFrame::new(),
+            context: admin_ctx,
+            session: None,
+            admin: true,
+            active: true,
+        };
+        let mut sessions = Sessions::new("owner".into(), "project".into(), "human".into(),
+            Some(socket_path.clone()), approve_at + 3600);
+        let issued = if preissue {
+            Some(sessions.issue("agent".into(), vec![task_id], approve_at + 600, approve_at, |_, _| Ok(())).unwrap())
+        } else {
+            None
+        };
+        let broker = Broker {
+            owner,
+            sessions,
+            peers: vec![admin_peer],
+            pending: Vec::new(),
+            listener: Some(listener),
+            destinations: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            last_request: Instant::now(),
+            idle: None,
+        };
+        let handle = std::thread::spawn(move || broker.serve());
+        let admin = FramedChannel::new(client_end, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+        SpawnedBroker { handle, admin, socket_path, task_id, dir, issued }
+    }
+
+    fn admin_request(client: &mut FramedChannel, value: Value) -> Value {
+        client.send(&value).unwrap();
+        client.receive().unwrap()
+    }
+
+    fn write_session_file(dir: &tempfile::TempDir, issued: &Value) -> PathBuf {
+        let session = &issued["session"];
+        let path = dir.path().join("session.json");
+        let file = json!({"id": session["id"], "socket": session["socket"],
+            "token": session["token"], "expires_at": session["expires_at"]});
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        platform::fixture::set_mode(&path, 0o600);
+        path
+    }
+
+    #[test]
+    fn broker_serve_bridge_session_revoke_evicts_peer_then_shutdown_exits_ok() {
+        let spawned = spawn_broker(now(), false);
+        let (handle, mut admin_client, task_id, dir) = (spawned.handle, spawned.admin, spawned.task_id, spawned.dir);
+        let issued = admin_request(&mut admin_client, json!({
+            "op": "issue_session", "principal": "agent", "tasks": [task_id], "expires_at": now() + 600 }));
+        assert_eq!(issued["ok"], true, "{issued}");
+        let session_id: Uuid = serde_json::from_value(issued["session"]["id"].clone()).unwrap();
+        let session_path = write_session_file(&dir, &issued);
+        let (mut bridge, _) = crate::agent_bridge::connect(&session_path, now()).unwrap();
+        let generate = |request: Uuid| json!({"op": "generate", "task": task_id, "request": request, "kind": "ApiKey"});
+        bridge.send(&generate(Uuid::new_v4())).unwrap();
+        let response = bridge.receive().unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert!(response["receipt"]["record"].is_string());
+
+        let revoked = admin_request(&mut admin_client, json!({"op": "revoke_session", "session": session_id}));
+        assert_eq!(revoked["ok"], true, "{revoked}");
+        let mut evicted = false;
+        for _ in 0..50 {
+            if bridge.send(&generate(Uuid::new_v4())).is_err() { evicted = true; break; }
+            match bridge.receive() {
+                Ok(response) if response["ok"] == true => std::thread::sleep(Duration::from_millis(20)),
+                Ok(_) => { evicted = true; break; }
+                Err(_) => { evicted = true; break; }
+            }
+        }
+        assert!(evicted, "revoked bridge peer was not evicted");
+
+        let shutdown = admin_request(&mut admin_client, json!({"op": "shutdown"}));
+        assert_eq!(shutdown["ok"], true);
+        assert_eq!(handle.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn broker_serve_stalled_admission_is_evicted_without_blocking_admin() {
+        let spawned = spawn_broker(now(), false);
+        let (handle, mut admin_client, socket_path, dir) = (spawned.handle, spawned.admin, spawned.socket_path, spawned.dir);
+        let status = admin_request(&mut admin_client, json!({"op": "status"}));
+        assert_eq!(status["ok"], true, "{status}");
+
+        let raw = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+        let mut stalled = FramedChannel::new(raw, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(1_700));
+
+        let status = admin_request(&mut admin_client, json!({"op": "status"}));
+        assert_eq!(status["ok"], true, "{status}");
+        let attempt = stalled.send(&json!({"op": "attach", "token": "0".repeat(64)}));
+        assert!(attempt.is_err() || stalled.receive().is_err(), "stalled admission was not evicted");
+
+        let shutdown = admin_request(&mut admin_client, json!({"op": "shutdown"}));
+        assert_eq!(shutdown["ok"], true);
+        assert_eq!(handle.join().unwrap(), Ok(()));
+        drop(dir);
+    }
+
+    #[test]
+    fn broker_serve_admin_disconnect_returns_interaction_required() {
+        let spawned = spawn_broker(now(), false);
+        let (handle, admin_client, dir) = (spawned.handle, spawned.admin, spawned.dir);
+        drop(admin_client);
+        assert_eq!(handle.join().unwrap(), Err(Error::InteractionRequired));
+        drop(dir);
+    }
+
+    #[test]
+    fn broker_serve_clock_rollback_during_admission_latches_clock_frozen() {
+        let future = now() + 100;
+        let spawned = spawn_broker(future, true);
+        let (handle, mut admin_client, dir, issued) = (spawned.handle, spawned.admin, spawned.dir, spawned.issued);
+        let session_path = write_session_file(&dir, &issued.unwrap());
+        let connected = crate::agent_bridge::connect(&session_path, now());
+        assert!(connected.is_err(), "bridge admission must fail on a >5s clock rollback");
+
+        let status = admin_request(&mut admin_client, json!({"op": "status"}));
+        assert_eq!(status["clock_frozen"], true, "{status}");
+        let shutdown = admin_request(&mut admin_client, json!({"op": "shutdown"}));
+        assert_eq!(shutdown["ok"], true);
+        assert_eq!(handle.join().unwrap(), Ok(()));
+        drop(dir);
     }
 
     #[test]

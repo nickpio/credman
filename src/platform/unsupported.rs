@@ -70,6 +70,7 @@ pub(crate) fn read_descriptor(_fd: Descriptor, _limit: usize) -> io::Result<Zero
 pub(crate) fn close_unlisted(_keep: &BTreeSet<Descriptor>) -> io::Result<()> { unsupported() }
 pub(crate) fn stream_from_descriptor(_fd: Descriptor) -> io::Result<Stream> { unsupported() }
 pub(crate) fn distinct_sockets(_descriptors: impl Iterator<Item = Descriptor>) -> io::Result<()> { unsupported() }
+pub(crate) fn reject_socket_alias(_fd: Descriptor, _others: &[Descriptor]) -> io::Result<()> { unsupported() }
 pub(crate) fn output_file(_fd: Descriptor, _inputs: &[Descriptor]) -> io::Result<File> { unsupported() }
 
 /// Every command calls this first, so nothing else in this file is reached in practice.

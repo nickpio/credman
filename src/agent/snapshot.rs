@@ -45,18 +45,6 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn serializations() -> usize { SERIALIZATIONS.with(|count| count.get()) }
 
-/// Runs test-only verification work without counting its serializations.
-#[cfg(test)]
-pub(super) fn uncounted<R>(work: impl FnOnce() -> R) -> R {
-    let saved = SERIALIZATIONS.with(|count| count.get());
-    let result = work();
-    SERIALIZATIONS.with(|count| count.set(saved));
-    result
-}
-
-#[cfg(not(test))]
-pub(super) fn uncounted<R>(work: impl FnOnce() -> R) -> R { work() }
-
 /// Serialize without validating. Callers that already ran `validate` use this to avoid a second pass.
 pub(super) fn serialize(app: &Application) -> Result<Zeroizing<Vec<u8>>, Error> {
     #[cfg(test)]
@@ -124,12 +112,16 @@ pub(super) fn validate(app: &Application) -> Result<(), Error> {
     ensure(app.generation > 0 && (!app.clock_frozen || app.last_time.is_some()))?;
     ensure([app.tasks.len(), app.records.len(), app.grants.len(), app.requests.len(),
         app.revoked_tasks.len(), app.deliveries.len(), app.audit.len(), app.baselines.len()].iter().all(|n| *n <= LIMIT))?;
-    // Reuse authoritative task-bound validation without treating expired/revoked approvals as invalid history.
-    let mut checker = Application::default();
+    // Single pass: every retained task binds this vault to one owner/workspace scope,
+    // without treating expired/revoked approvals as invalid history.
+    let mut scope: Option<(&str, &str)> = None;
     for (id, task) in &app.tasks {
-        ensure(!id.is_nil() && *id == task.id && !task.workspace.is_empty())?;
-        let admin = AuthenticatedContext::from_authenticated_admin(task.owner.clone(), "snapshot-validation".into(), task.workspace.clone());
-        checker.approve_task(&admin, task.clone(), Time::MIN).map_err(|_| Error::InvalidStorage)?;
+        ensure(!id.is_nil() && *id == task.id)?;
+        match scope {
+            None => scope = Some((&task.owner, &task.workspace)),
+            Some((owner, workspace)) => ensure(owner == task.owner && workspace == task.workspace)?,
+        }
+        validate_task_spec(task, Time::MIN).map_err(|_| Error::InvalidStorage)?;
     }
     for id in &app.revoked_tasks { ensure(app.tasks.contains_key(id))?; }
     for (id, r) in &app.records {
@@ -153,7 +145,7 @@ pub(super) fn validate(app: &Application) -> Result<(), Error> {
         ensure(!id.is_nil() && same_scope(t, r) && g.version > 0 && g.version <= r.secret_version
             && (!r.deleted || g.revoked) && !spec.fields.is_empty()
             && !spec.permissions.is_empty() && !spec.permissions.contains(&Permission::AccessGrant)
-            && !spec.recipient.is_empty() && spec.recipient.len() <= 2048
+            && !spec.recipient.trim().is_empty() && spec.recipient.len() <= 2048
             && spec.fields.is_subset(&t.fields) && spec.permissions.is_subset(&t.permissions)
             && spec.destinations.is_subset(&t.destinations) && spec.expires_at > Time::MIN && spec.expires_at <= t.expires_at
             && (!spec.permissions.contains(&Permission::SecretUse) || !spec.destinations.is_empty())
@@ -217,7 +209,7 @@ pub(super) fn validate(app: &Application) -> Result<(), Error> {
         for gid in &base.pruned_grants {
             let grant = app.grants.get(gid).ok_or(Error::InvalidStorage)?;
             ensure(grant.record == *id && accounted_grants.insert(*gid))?;
-            ensure(!app.requests.values().any(|cached| cached.kind == CachedKind::Share && cached.result.grant == Some(*gid)))?;
+            ensure(!shares.contains(gid))?;
         }
     }
     for (id, r) in &app.records {
@@ -249,6 +241,7 @@ pub(super) fn validate(app: &Application) -> Result<(), Error> {
     ensure(shares.len() + accounted_grants.len() == app.grants.len() && shares.is_disjoint(&accounted_grants))?;
     let mut delivery_keys = BTreeSet::new();
     let mut registrations = BTreeSet::new();
+    let mut verified_login_records: BTreeSet<Uuid> = BTreeSet::new();
     for (id, d) in &app.deliveries {
         let t = app.tasks.get(&d.task).ok_or(Error::InvalidStorage)?;
         let r = app.records.get(&d.record).ok_or(Error::InvalidStorage)?;
@@ -267,11 +260,14 @@ pub(super) fn validate(app: &Application) -> Result<(), Error> {
             ensure(r.kind == CredentialKind::Login && d.fields.contains(&Field::Username) && d.fields.contains(&Field::Password))?;
         }
         if d.action == PrivateAction::Register && d.dispatched { ensure(registrations.insert(d.record))?; }
+        if d.action == PrivateAction::Login && d.dispatched
+            && d.status == Some(DeliveryStatus::Accepted) && d.version == r.secret_version {
+            verified_login_records.insert(d.record);
+        }
     }
     for r in app.records.values().filter(|r| r.signup == SignupState::VerifiedLogin) {
         let sealed = app.baselines.get(&r.id).is_some_and(|base| base.verified_login);
-        ensure(sealed || app.deliveries.values().any(|d| d.record == r.id && d.version == r.secret_version
-            && d.action == PrivateAction::Login && d.dispatched && d.status == Some(DeliveryStatus::Accepted)))?;
+        ensure(sealed || verified_login_records.contains(&r.id))?;
     }
     for event in &app.audit {
         let t = app.tasks.get(&event.task).ok_or(Error::InvalidStorage)?;
@@ -307,11 +303,14 @@ pub(super) fn should_compact(app: &Application) -> bool {
 
 /// Drop history that the retry window no longer needs. Deterministic, and `validate` still has to pass before publication.
 pub(super) fn compact(app: &mut Application) {
+    let mut requests_by_record: BTreeMap<Uuid, Vec<(u64, RequestKey)>> = BTreeMap::new();
+    for (key, cached) in &app.requests {
+        requests_by_record.entry(cached.result.record)
+            .or_default().push((cached.result.revision, key.clone()));
+    }
     let record_ids: Vec<Uuid> = app.records.keys().copied().collect();
     for id in record_ids {
-        let mut revisions: Vec<(u64, RequestKey)> = app.requests.iter()
-            .filter(|(_, cached)| cached.result.record == id)
-            .map(|(key, cached)| (cached.result.revision, key.clone())).collect();
+        let Some(mut revisions) = requests_by_record.remove(&id) else { continue };
         revisions.sort_by_key(|(revision, _)| *revision);
         let through = app.baselines.get(&id).map(|base| base.through).unwrap_or(0);
         let mut next_revision = through + 1;
@@ -342,13 +341,15 @@ pub(super) fn compact(app: &mut Application) {
         }
         base.pruned_grants.sort();
     }
+    let referenced_grants: BTreeSet<Uuid> = app.requests.values()
+        .filter_map(|cached| cached.result.grant).collect();
     let grant_ids: Vec<Uuid> = app.grants.keys().copied().collect();
     for gid in grant_ids {
         let Some(grant) = app.grants.get(&gid) else { continue };
         let expired = app.last_time.is_some_and(|now| grant.spec.expires_at <= now);
         let record = grant.record;
         if !grant.revoked && !expired { continue; }
-        if app.requests.values().any(|cached| cached.result.grant == Some(gid)) { continue; }
+        if referenced_grants.contains(&gid) { continue; }
         app.grants.remove(&gid);
         if let Some(base) = app.baselines.get_mut(&record) { base.pruned_grants.retain(|id| *id != gid); }
     }
@@ -369,19 +370,23 @@ pub(super) fn compact(app: &mut Application) {
         }
         app.deliveries.remove(&id);
     }
+    let mut referenced_records: BTreeSet<Uuid> = BTreeSet::new();
+    referenced_records.extend(app.grants.values().map(|grant| grant.record));
+    referenced_records.extend(app.deliveries.values().map(|delivery| delivery.record));
+    referenced_records.extend(app.requests.values().map(|cached| cached.result.record));
     let dropped_records: Vec<Uuid> = app.records.iter().filter(|(id, record)| record.deleted
-        && app.grants.values().all(|grant| grant.record != **id)
-        && app.deliveries.values().all(|delivery| delivery.record != **id)
-        && app.requests.values().all(|cached| cached.result.record != **id)).map(|(id, _)| *id).collect();
+        && !referenced_records.contains(id)).map(|(id, _)| *id).collect();
     for id in dropped_records {
         app.records.remove(&id);
         app.baselines.remove(&id);
     }
-    let referenced = |id: Uuid| app.records.values().any(|record| record.task == id)
-        || app.grants.values().any(|grant| grant.issuer_task == id)
-        || app.deliveries.values().any(|delivery| delivery.task == id || delivery.key.task == id)
-        || app.requests.keys().any(|key| key.task == id);
-    let mut remove_tasks: Vec<Uuid> = app.tasks.iter().filter(|(id, task)| !referenced(**id)
+    let mut referenced_tasks: BTreeSet<Uuid> = BTreeSet::new();
+    referenced_tasks.extend(app.records.values().map(|record| record.task));
+    referenced_tasks.extend(app.grants.values().map(|grant| grant.issuer_task));
+    referenced_tasks.extend(app.deliveries.values().map(|delivery| delivery.task));
+    referenced_tasks.extend(app.deliveries.values().map(|delivery| delivery.key.task));
+    referenced_tasks.extend(app.requests.keys().map(|key| key.task));
+    let mut remove_tasks: Vec<Uuid> = app.tasks.iter().filter(|(id, task)| !referenced_tasks.contains(id)
         && (app.revoked_tasks.contains(id) || app.last_time.is_some_and(|now| task.expires_at <= now)))
         .map(|(id, _)| *id).collect();
     if !app.tasks.is_empty() && remove_tasks.len() == app.tasks.len() {
@@ -416,17 +421,6 @@ pub(super) fn compact(app: &mut Application) {
         || base.registration_dispatched || base.verified_login || !base.pruned_grants.is_empty()));
 }
 
-pub(super) fn clock_only_difference(current: &Application, candidate: &Application) -> Result<bool, Error> {
-    // Encode through zeroizing buffers; do not materialize secrets in a serde_json::Value.
-    let mut left = current.clone();
-    let mut right = candidate.clone();
-    let high = left.last_time.max(right.last_time);
-    left.last_time = high;
-    right.last_time = high;
-    left.generation = 1;
-    right.generation = 1;
-    Ok(*encode(&left)? == *encode(&right)?)
-}
 
 #[cfg(test)]
 mod tests {
@@ -576,6 +570,114 @@ mod tests {
         compact(&mut deleted);
         validate(&deleted).unwrap();
         assert!(deleted.records.is_empty());
+    }
+
+    #[test]
+    fn validate_and_compact_stay_fast_with_thousands_of_entries() {
+        use std::time::Instant;
+
+        const N: usize = 2_000;
+        let mut app = Application { generation: 1, last_time: Some(100), ..Application::default() };
+        for index in 0..N {
+            let task_id = Uuid::from_u128(index as u128 + 1);
+            let record_id = Uuid::from_u128(1_000_000 + index as u128);
+            let grant_id = Uuid::from_u128(2_000_000 + index as u128);
+            let task = TaskApproval {
+                id: task_id,
+                owner: "owner".into(),
+                principal: "agent".into(),
+                workspace: "project".into(),
+                service: "svc".into(),
+                origin: "https://svc.example.invalid".into(),
+                fields: [Field::Username, Field::Password].into_iter().collect(),
+                permissions: [Permission::SecretWrite, Permission::SecretUse, Permission::AccessGrant]
+                    .into_iter().collect(),
+                destinations: ["dest".into()].into_iter().collect(),
+                expires_at: 10_000,
+                share: None,
+            };
+            app.tasks.insert(task_id, task);
+            let mut values = BTreeMap::new();
+            values.insert(Field::Username, Zeroizing::new("user".into()));
+            values.insert(Field::Password, Zeroizing::new("synthetic-password".into()));
+            app.records.insert(record_id, Record {
+                id: record_id,
+                owner: "owner".into(),
+                workspace: "project".into(),
+                created_by: "agent".into(),
+                task: task_id,
+                service: "svc".into(),
+                origin: "https://svc.example.invalid".into(),
+                kind: CredentialKind::Login,
+                revision: 2,
+                secret_version: 1,
+                values: SecretInput(values),
+                signup: SignupState::Pending,
+                deleted: false,
+                restored: false,
+            });
+            app.grants.insert(grant_id, Grant {
+                record: record_id,
+                spec: GrantSpec {
+                    recipient: "peer".into(),
+                    fields: [Field::Password].into_iter().collect(),
+                    permissions: [Permission::SecretUse].into_iter().collect(),
+                    destinations: ["dest".into()].into_iter().collect(),
+                    expires_at: 10_000,
+                    follow_active: false,
+                },
+                revoked: false,
+                version: 1,
+                issuer_task: task_id,
+                admin_issued: true,
+            });
+            let make_request = |id: u128, revision: u64, grant: Option<Uuid>, kind: CachedKind| {
+                (RequestKey {
+                    owner: "owner".into(),
+                    principal: "agent".into(),
+                    task: task_id,
+                    id: Uuid::from_u128(id),
+                }, Remembered {
+                    fingerprint: [0; 32],
+                    result: Receipt { record: record_id, revision, grant },
+                    kind,
+                    at: Some(100 - RETRY_WINDOW),
+                })
+            };
+            let (create_key, create) = make_request(3_000_000 + index as u128 * 2, 1, None, CachedKind::Create);
+            app.requests.insert(create_key, create);
+            let (share_key, share) = make_request(3_000_001 + index as u128 * 2, 2, Some(grant_id), CachedKind::Share);
+            app.requests.insert(share_key, share);
+        }
+        validate(&app).unwrap();
+        let started = Instant::now();
+        validate(&app).unwrap();
+        compact(&mut app);
+        validate(&app).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(app.tasks.len(), N);
+        assert_eq!(app.records.len(), N);
+        assert_eq!(app.grants.len(), N);
+        assert!(app.requests.is_empty(), "aged receipts should fold into baselines");
+        assert_eq!(app.baselines.len(), N);
+        assert!(elapsed < std::time::Duration::from_secs(5), "validate+compact took {elapsed:?}");
+    }
+
+    #[test]
+    fn whitespace_only_grant_recipient_fails_validation() {
+        use super::super::tests::{agent, grant};
+
+        let (mut app, ta, _, receipt) = super::super::tests::setup();
+        app.generation = 1;
+        app.mutate(&agent("a"), ta, Uuid::new_v4(), Mutation::Share {
+            record: receipt.record, expected: 1, grant: grant(),
+        }, 3).unwrap();
+        validate(&app).unwrap();
+        for grant in app.grants.values_mut() {
+            grant.spec.recipient = "   ".into();
+        }
+        assert_eq!(validate(&app), Err(Error::InvalidStorage));
+        assert_eq!(encode(&app), Err(Error::InvalidStorage));
     }
 
     fn setup_deleted() -> Application {

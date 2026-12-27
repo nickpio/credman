@@ -119,19 +119,6 @@ pub fn validate_mnemonic(phrase: &str) -> Result<(), CryptoError> {
     parse_mnemonic(phrase).map(|_| ())
 }
 
-#[allow(dead_code)]
-pub fn normalize_mnemonic(phrase: &str) -> String {
-    let lowered = Zeroizing::new(phrase.to_lowercase());
-    match Mnemonic::parse_in_normalized(Language::English, &lowered) {
-        Ok(mnemonic) => mnemonic.to_string(),
-        Err(_) => phrase
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" "),
-    }
-}
-
 pub fn derive_key(
     mnemonic: &str,
     salt: &[u8],
@@ -231,7 +218,6 @@ mod tests {
                 .join("   \t\n ")
         );
         validate_mnemonic(&messy).unwrap();
-        assert_eq!(normalize_mnemonic(&messy), canonical);
         let salt = random_salt();
         let params = KdfParams {
             m_kib: 16,

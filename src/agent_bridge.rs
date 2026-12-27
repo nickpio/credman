@@ -12,11 +12,21 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agent::{AuthenticatedContext, Error};
-use crate::agent_ipc::{strict_json, FramedChannel};
+use crate::agent_ipc::{strict_json, FramedChannel, ZeroizingValue};
 use crate::platform::{self, Dir, Open, Stream};
 
 pub(crate) const CAPACITY: usize = 32;
 const MAX_TASKS: usize = 64;
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_token(bytes: &[u8; 32]) -> Zeroizing<String> {
+    let mut token = Zeroizing::new(String::with_capacity(64));
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    token
+}
 
 pub(crate) struct Sessions {
     entries: BTreeMap<Uuid, Session>,
@@ -50,7 +60,7 @@ impl Sessions {
         if self.entries.len() >= CAPACITY { return Err(Error::Capacity); }
         let mut random = Zeroizing::new([0u8; 32]);
         OsRng.try_fill_bytes(random.as_mut()).map_err(|_| Error::InteractionRequired)?;
-        let token = Zeroizing::new(random.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let token = hex_token(&random);
         let digest = Sha256::digest(token.as_bytes()).into();
         let id = Uuid::new_v4();
         self.entries.insert(id, Session { digest: Some(digest), principal, tasks: allowed, expires_at });
@@ -97,9 +107,10 @@ impl Sessions {
         value: Value,
         now: i64,
     ) -> Result<(Uuid, AuthenticatedContext, FramedChannel), Error> {
-        let result = serde_json::from_value::<Attach>(value).map_err(|_| Error::Denied).and_then(|attach| {
+        let value = ZeroizingValue(value);
+        let result = serde_json::from_value::<Attach>((*value).clone()).map_err(|_| Error::Denied).and_then(|attach| {
             if attach.op != "attach" { return Err(Error::Denied); }
-            self.attach(&attach.token, now.max(chrono::Utc::now().timestamp()))
+            self.attach(&attach.token, now)
         });
         match result {
             Ok((id, context)) => {
@@ -160,7 +171,8 @@ pub(crate) fn connect(path: &Path, now: i64) -> Result<(FramedChannel, i64), Err
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(4097).read_to_end(&mut bytes).map_err(|_| Error::Invalid)?;
     if bytes.len() > 4096 { return Err(Error::Invalid); }
-    let session: SessionFile = serde_json::from_value(strict_json(&bytes).map_err(|_| Error::Invalid)?)
+    let parsed = ZeroizingValue(strict_json(&bytes).map_err(|_| Error::Invalid)?);
+    let session: SessionFile = serde_json::from_value((*parsed).clone())
         .map_err(|_| Error::Invalid)?;
     if session.id.is_nil() { return Err(Error::Denied); }
     frontend_deadline(session.expires_at, now)?;
@@ -169,8 +181,11 @@ pub(crate) fn connect(path: &Path, now: i64) -> Result<(FramedChannel, i64), Err
     let stream = directory.connect(&session.socket, &name, Duration::from_secs(1)).map_err(|_| Error::Denied)?;
     check_uid(&stream)?;
     let mut channel = FramedChannel::new(stream, Duration::from_secs(5), Duration::from_secs(5)).map_err(|_| Error::Denied)?;
-    channel.send(&json!({"op":"attach","token":session.token.as_str()})).map_err(|_| Error::Denied)?;
+    let attach = ZeroizingValue(json!({"op":"attach","token":session.token.as_str()}));
+    channel.send(&attach).map_err(|_| Error::Denied)?;
     if channel.receive().map_err(|_| Error::Denied)? != json!({"ok":true}) { return Err(Error::Denied); }
+    channel.set_timeouts(crate::agent_https::MAX_WALL_TIMEOUT + Duration::from_secs(5), Duration::from_secs(5))
+        .map_err(|_| Error::Denied)?;
     Ok((channel, session.expires_at))
 }
 
@@ -183,6 +198,52 @@ mod tests {
     }
     fn issue(sessions: &mut Sessions, principal: &str, tasks: Vec<Uuid>, expiry: i64, now: i64) -> Result<Value, Error> {
         sessions.issue(principal.into(), tasks, expiry, now, |_, _| Ok(()))
+    }
+    #[test]
+    fn connect_relaxes_read_timeout_beyond_max_wall_after_attach() {
+        let dir = platform::fixture::private_directory();
+        let socket_path = dir.path().join("bridge.sock");
+        let listener = Listener::bind(&socket_path).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let token = "a".repeat(64);
+        let session = json!({"id": Uuid::new_v4(), "socket": socket_path, "token": token, "expires_at": now + 300});
+        let session_path = dir.path().join("session.json");
+        std::fs::write(&session_path, serde_json::to_vec(&session).unwrap()).unwrap();
+        platform::fixture::set_mode(&session_path, 0o600);
+        let attach_token = token.clone();
+        std::thread::spawn(move || {
+            let stream = loop {
+                match listener.socket.accept() {
+                    Ok(stream) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            let mut server = FramedChannel::new(stream, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+            let attach = server.receive().unwrap();
+            assert_eq!(attach["op"], json!("attach"));
+            assert_eq!(attach["token"], json!(attach_token));
+            server.send(&json!({"ok": true})).unwrap();
+        });
+        let (channel, expires_at) = connect(&session_path, now).unwrap();
+        assert_eq!(expires_at, now + 300);
+        assert!(channel.read_timeout() > crate::agent_https::MAX_WALL_TIMEOUT);
+        assert_eq!(channel.read_timeout(), crate::agent_https::MAX_WALL_TIMEOUT + Duration::from_secs(5));
+        assert_eq!(channel.write_timeout(), Duration::from_secs(5));
+    }
+    #[test]
+    fn hex_token_is_64_lowercase_hex_chars_without_formatting_allocations() {
+        let token = hex_token(&[0xab; 32]);
+        assert_eq!(token.as_str(), "ab".repeat(32));
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(token.capacity() >= 64);
+        let mut sequential = [0u8; 32];
+        for (index, byte) in sequential.iter_mut().enumerate() { *byte = index as u8; }
+        assert_eq!(hex_token(&sequential).as_str(),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     }
     #[test]
     fn session_token_is_single_use_and_scope_survives_attach() {
