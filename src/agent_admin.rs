@@ -6,10 +6,9 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use serde::Deserialize;
-use zeroize::Zeroizing;
 
 use crate::agent::{AuthenticatedContext, BackupSecret, DurableVault, Error};
-use crate::agent_broker::{close_unlisted, harden, open_fd, read_fd};
+use crate::agent_broker::{close_unlisted, harden, open_fd, read_fd, read_secret_text};
 use crate::agent_ipc::strict_json;
 use crate::platform::Descriptor;
 
@@ -41,11 +40,6 @@ fn parse_identity(bytes: &[u8]) -> Result<Identity, Error> {
         return Err(Error::Invalid);
     }
     Ok(identity)
-}
-
-fn text(fd: Descriptor) -> Result<Zeroizing<String>, Error> {
-    let bytes = read_fd(fd, 4096)?;
-    Ok(Zeroizing::new(std::str::from_utf8(&bytes).map_err(|_| Error::Invalid)?.to_owned()))
 }
 
 fn output(fd: Descriptor, inputs: &[Descriptor]) -> Result<File, Error> {
@@ -81,17 +75,17 @@ pub(crate) fn run(options: Options) -> Result<(), Error> {
     let identity_bytes = read_fd(options.identity_fd, 65536)?;
     let identity = parse_identity(&identity_bytes)?;
     let context = AuthenticatedContext::from_authenticated_admin(identity.owner, identity.principal, identity.workspace);
-    let seed = text(options.seed_fd)?;
+    let seed = read_secret_text(options.seed_fd)?;
     match options.operation {
         Operation::Backup { secret_fd, passphrase, .. } => {
-            let secret = text(secret_fd)?;
+            let secret = read_secret_text(secret_fd)?;
             let kind = if passphrase { BackupSecret::Passphrase(&secret) } else { BackupSecret::Seed(&secret) };
             let owner = DurableVault::open(&options.directory, &seed)?;
             let bytes = owner.export_backup(&context, kind)?;
             write_output(destination.ok_or(Error::Invalid)?, &bytes)
         }
         Operation::Restore { secret_fd, passphrase, backup_fd } => {
-            let secret = text(secret_fd)?;
+            let secret = read_secret_text(secret_fd)?;
             let bytes = read_fd(backup_fd, 32 * 1024 * 1024)?;
             let kind = if passphrase { BackupSecret::Passphrase(&secret) } else { BackupSecret::Seed(&secret) };
             let _owner = DurableVault::restore_backup(&options.directory, &seed, &context, &bytes, kind, Utc::now().timestamp())?;
@@ -103,7 +97,7 @@ pub(crate) fn run(options: Options) -> Result<(), Error> {
             Ok(())
         }
         Operation::Rekey { new_seed_fd } => {
-            let new_seed = text(new_seed_fd)?;
+            let new_seed = read_secret_text(new_seed_fd)?;
             let mut owner = DurableVault::open(&options.directory, &seed)?;
             owner.rekey(&context, &new_seed)
         }

@@ -463,7 +463,7 @@ pub(crate) fn read_descriptor(fd: Descriptor, limit: usize) -> io::Result<Zeroiz
     claim(fd)?;
     // SAFETY: the supervisor transfers this validated unique descriptor to the broker.
     let file = unsafe { File::from_raw_fd(fd) };
-    let mut bytes = Zeroizing::new(Vec::new());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit.min(65_536) + 1));
     file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit { return Err(invalid()); }
     Ok(bytes)
@@ -562,9 +562,21 @@ fn unix_stream_socket(fd: RawFd) -> bool {
         return false;
     }
     // An unnamed socket may report a zero-length address, leaving the zeroed family in place.
-    size as usize >= std::mem::size_of::<libc::sa_family_t>()
+    size as usize >= std::mem::offset_of!(libc::sockaddr_storage, ss_family)
+        + std::mem::size_of::<libc::sa_family_t>()
         && address.ss_family as libc::c_int == libc::AF_UNIX
         && socket_option(fd, libc::SO_TYPE) == Some(libc::SOCK_STREAM)
+}
+
+/// Rejects a descriptor that is a socket or aliases any of `others` by (device, inode).
+/// Regular files (including unlinked temp files) and pipes remain acceptable.
+pub(crate) fn reject_socket_alias(fd: Descriptor, others: &[Descriptor]) -> io::Result<()> {
+    let node = descriptor_node(fd)?;
+    if node.socket { return Err(invalid()); }
+    for other in others {
+        if descriptor_node(*other)?.identity == node.identity { return Err(invalid()); }
+    }
+    Ok(())
 }
 
 /// Every descriptor must be a socket and no two may refer to the same one.
@@ -965,11 +977,38 @@ mod tests {
         let idle = read_timeout(&mut local, &mut buffer, Duration::from_millis(20)).unwrap_err();
         assert!(matches!(idle.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
         assert_eq!(write_timeout(&mut local, b"ping", Duration::from_secs(1)).unwrap(), 4);
+        // Drain the request first: closing with unread data resets the connection
+        // instead of delivering the queued reply followed by EOF.
+        let mut echoed = [0u8; 4];
+        peer.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"ping");
         peer.write_all(b"done").unwrap();
         drop(peer);
         assert_eq!(read_timeout(&mut local, &mut buffer, Duration::from_secs(1)).unwrap(), 4);
         assert_eq!(&buffer, b"done");
         assert_eq!(read_timeout(&mut local, &mut buffer, Duration::from_secs(1)).unwrap(), 0);
+    }
+
+    #[test]
+    fn plain_input_descriptors_reject_sockets_and_hardlink_aliases() {
+        let (socket, _peer) = stream_pair();
+        assert!(reject_socket_alias(socket.as_raw_fd(), &[]).is_err());
+        let duplicate = socket.try_clone().unwrap();
+        assert!(reject_socket_alias(duplicate.as_raw_fd(), &[socket.as_raw_fd()]).is_err());
+
+        let (reader, _writer) = pipe();
+        assert!(reject_socket_alias(reader.as_raw_fd(), &[]).is_ok());
+
+        let temp = private_directory();
+        let one = temp.path().join("one");
+        let two = temp.path().join("two");
+        std::fs::write(&one, b"x").unwrap();
+        std::fs::hard_link(&one, &two).unwrap();
+        let first = File::open(&one).unwrap();
+        let alias = File::open(&two).unwrap();
+        assert!(reject_socket_alias(first.as_raw_fd(), &[]).is_ok());
+        assert!(reject_socket_alias(first.as_raw_fd(), &[alias.as_raw_fd()]).is_err());
+        assert!(reject_socket_alias(first.as_raw_fd(), &[reader.as_raw_fd()]).is_ok());
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub(crate) enum Field { Label, Username, Password, ApiKey, Notes }
 pub(crate) enum Permission { MetadataRead, SecretUse, SecretRead, SecretWrite, AccessGrant, EntryDelete }
 
 impl Field {
-    fn secret(self) -> bool { matches!(self, Self::Password | Self::ApiKey) }
+    pub(crate) fn is_secret(self) -> bool { matches!(self, Self::Password | Self::ApiKey) }
 }
 
 /// Never deserialize identity or administration authority from an agent request.
@@ -61,7 +61,7 @@ impl AuthenticatedContext {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShareBounds {
     pub(crate) recipients: BTreeSet<String>,
@@ -73,7 +73,7 @@ pub(crate) struct ShareBounds {
     pub(crate) allow_follow_active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskApproval {
     pub(crate) id: Uuid,
@@ -90,7 +90,7 @@ pub(crate) struct TaskApproval {
 }
 
 /// Intentionally no Debug. Serialization is used only for internal request fingerprints.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SecretInput(BTreeMap<Field, Zeroizing<String>>);
 
 impl Serialize for SecretInput {
@@ -124,9 +124,9 @@ impl<'de> Deserialize<'de> for SecretInput {
 }
 
 impl SecretInput {
-    pub(crate) fn metadata_only(&self) -> bool { self.0.keys().all(|field| !field.secret()) }
+    pub(crate) fn metadata_only(&self) -> bool { self.0.keys().all(|field| !field.is_secret()) }
     fn changes_credential(&self) -> bool {
-        self.0.keys().any(|field| field.secret() || *field == Field::Username)
+        self.0.keys().any(|field| field.is_secret() || *field == Field::Username)
     }
     #[cfg(test)]
     pub(crate) fn new(fields: BTreeMap<Field, String>) -> Self {
@@ -135,7 +135,7 @@ impl SecretInput {
     fn fields(&self) -> Fields { self.0.keys().copied().collect() }
     fn valid(&self) -> bool {
         !self.0.is_empty() && self.0.len() <= 5
-            && self.0.iter().all(|(field, value)| value.len() <= 8192 && (!field.secret() || !value.is_empty()))
+            && self.0.iter().all(|(field, value)| value.len() <= 8192 && (!field.is_secret() || !value.is_empty()))
     }
 }
 
@@ -157,7 +157,7 @@ pub(crate) enum CredentialKind { Login, ApiKey }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SignupState { Pending, Submitted, ReportedSuccess, VerifiedLogin, Rejected, HumanRequired, Unknown }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     id: Uuid,
@@ -176,7 +176,7 @@ struct Record {
     restored: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrantSpec {
     pub(crate) recipient: String,
@@ -187,7 +187,7 @@ pub(crate) struct GrantSpec {
     /// When true, later secret versions stay authorized. Pinned grants match the issued version.
     pub(crate) follow_active: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant { record: Uuid, spec: GrantSpec, revoked: bool, version: u64, issuer_task: Uuid, admin_issued: bool }
 
@@ -288,7 +288,7 @@ pub(crate) struct DeliveryReceipt { pub(crate) attempt: Uuid, pub(crate) status:
 struct RequestKey { owner: String, principal: String, task: Uuid, id: Uuid }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum CachedKind { Create, Patch, MetadataPatch, Delete, Share, Revoke, ReportOutcome }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Remembered {
     fingerprint: [u8; 32], result: Receipt, kind: CachedKind,
@@ -312,7 +312,7 @@ struct RecordBaseline {
     verified_login: bool,
 }
 
-fn generation_fields(kind: CredentialKind, username: Option<&str>) -> Result<Fields, Error> {
+pub(crate) fn generation_fields(kind: CredentialKind, username: Option<&str>) -> Result<Fields, Error> {
     match (kind, username) {
         (CredentialKind::Login, Some(name)) if !name.is_empty() && name.len() <= 2048 =>
             Ok([Field::Username, Field::Password].into_iter().collect()),
@@ -405,7 +405,7 @@ fn generate_values(kind: CredentialKind, username: Option<String>, policy: Optio
     Ok(SecretInput(values))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeliveryAttempt {
     task: Uuid, record: Uuid, version: u64, destination: String, fields: Fields,
@@ -423,7 +423,7 @@ struct DeliveryAttempt {
 pub(crate) enum AuditAction { Mutation, MetadataRead, SecretRead, SecretUse }
 
 /// Safe successful-transition events only. Bounded, volatile, not an authoritative audit log.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditEvent {
     pub(crate) task: Uuid,
@@ -456,6 +456,24 @@ struct Application {
     predecessor: Option<[u8; 32]>,
 }
 
+pub(super) fn validate_task_spec(task: &TaskApproval, now: Time) -> Result<(), Error> {
+    if task.id.is_nil() || task.expires_at <= now || task.fields.is_empty() || task.permissions.is_empty()
+        || task.owner.trim().is_empty() || task.principal.trim().is_empty() || task.workspace.trim().is_empty()
+        || task.service.trim().is_empty() || task.origin.trim().is_empty()
+        || [&task.owner, &task.principal, &task.workspace, &task.service, &task.origin].iter().any(|s| s.len() > 2048)
+        || task.destinations.len() > 32 || task.destinations.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
+    { return Err(Error::Invalid); }
+    if let Some(bounds) = &task.share {
+        if bounds.recipients.is_empty() || bounds.recipients.len() > 32
+            || bounds.recipients.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
+            || !bounds.fields.is_subset(&task.fields) || !bounds.permissions.is_subset(&task.permissions)
+            || !bounds.destinations.is_subset(&task.destinations) || bounds.expires_at > task.expires_at
+            || bounds.expires_at <= now || bounds.permissions.contains(&Permission::AccessGrant)
+        { return Err(Error::Invalid); }
+    }
+    Ok(())
+}
+
 impl Application {
     fn audit(&mut self, event: AuditEvent) {
         if self.audit.len() == 10_000 { self.audit.pop_front(); }
@@ -468,6 +486,23 @@ impl Application {
     }
 
     /// Administration only. Agent metadata/disclosure paths never expose this stream.
+    pub(crate) fn same_state_ignoring_clock(&self, other: &Self) -> bool {
+        let Self {
+            tasks, records, grants, requests, audit, last_time: _, clock_frozen,
+            generation: _, revoked_tasks, deliveries, baselines, predecessor,
+        } = self;
+        let Self {
+            tasks: other_tasks, records: other_records, grants: other_grants,
+            requests: other_requests, audit: other_audit, last_time: _, clock_frozen: other_clock_frozen,
+            generation: _, revoked_tasks: other_revoked_tasks, deliveries: other_deliveries,
+            baselines: other_baselines, predecessor: other_predecessor,
+        } = other;
+        tasks == other_tasks && records == other_records && grants == other_grants
+            && requests == other_requests && audit == other_audit && clock_frozen == other_clock_frozen
+            && revoked_tasks == other_revoked_tasks && deliveries == other_deliveries
+            && baselines == other_baselines && predecessor == other_predecessor
+    }
+
     pub(crate) fn audit_events(&self, admin: &AuthenticatedContext) -> Result<Vec<AuditEvent>, Error> {
         if !admin.admin { return Err(Error::Denied); }
         Ok(self.audit.iter().filter(|event| self.tasks.get(&event.task).is_some_and(|task|
@@ -501,20 +536,7 @@ impl Application {
         if self.tasks.values().any(|retained| retained.owner != task.owner || retained.workspace != task.workspace) {
             return Err(Error::Denied);
         }
-        if task.id.is_nil() || task.expires_at <= now || task.fields.is_empty() || task.permissions.is_empty()
-            || task.owner.trim().is_empty() || task.principal.trim().is_empty() || task.workspace.trim().is_empty()
-            || task.service.trim().is_empty() || task.origin.trim().is_empty()
-            || [&task.owner, &task.principal, &task.workspace, &task.service, &task.origin].iter().any(|s| s.len() > 2048)
-            || task.destinations.len() > 32 || task.destinations.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
-        { return Err(Error::Invalid); }
-        if let Some(bounds) = &task.share {
-            if bounds.recipients.is_empty() || bounds.recipients.len() > 32
-                || bounds.recipients.iter().any(|s| s.trim().is_empty() || s.len() > 2048)
-                || !bounds.fields.is_subset(&task.fields) || !bounds.permissions.is_subset(&task.permissions)
-                || !bounds.destinations.is_subset(&task.destinations) || bounds.expires_at > task.expires_at
-                || bounds.expires_at <= now || bounds.permissions.contains(&Permission::AccessGrant)
-            { return Err(Error::Invalid); }
-        }
+        validate_task_spec(&task, now)?;
         if self.tasks.contains_key(&task.id) { return Err(Error::Conflict); }
         if self.tasks.len() >= 10_000 { return Err(Error::Capacity); }
         self.tasks.insert(task.id, task);
@@ -759,7 +781,7 @@ impl Application {
     fn select(&self, ctx: &AuthenticatedContext, task: Uuid, record: Uuid,
               fields: &Fields, permission: Permission, destination: Option<&str>, now: Time) -> Result<SecretInput, Error> {
         if fields.is_empty() { return Err(Error::Invalid); }
-        if permission == Permission::MetadataRead && fields.iter().any(|f| f.secret()) { return Err(Error::Denied); }
+        if permission == Permission::MetadataRead && fields.iter().any(|f| f.is_secret()) { return Err(Error::Denied); }
         let t = self.task(ctx, task, now)?;
         let r = self.record(ctx, record)?;
         if !self.can(ctx, t, r, permission, fields, destination, now) { return Err(Error::Denied); }

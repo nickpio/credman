@@ -180,7 +180,13 @@ fn line(reader: &mut BufReader<File>, deadline: Instant) -> Result<Option<Zeroiz
         {
             return if bytes.is_empty() { Ok(None) } else { Err(Error::Invalid) };
         }
-        let buffer = reader.fill_buf().map_err(|_| Error::Invalid)?;
+        let buffer = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            // Loop back through ready(...) above so the frame deadline is re-enforced
+            // instead of busy-spinning on a nonblocking descriptor.
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => continue,
+            Err(_) => return Err(Error::Invalid),
+        };
         if buffer.is_empty() { return if bytes.is_empty() { Ok(None) } else { Err(Error::Invalid) }; }
         if bytes.is_empty() { frame_deadline = deadline.min(Instant::now() + Duration::from_secs(5)); }
         let count = buffer.iter().position(|b| *b == b'\n').map(|n| n + 1).unwrap_or(buffer.len());
@@ -398,6 +404,32 @@ mod tests {
         }
         let response = dispatch(json!({"jsonrpc":"2.0","id":1,"method":"ping","principal":"marker"}), &mut state, &mut channel).unwrap();
         assert_eq!(response, error(Value::Null, -32600, "Invalid Request"));
+    }
+    #[test]
+    fn line_retries_would_block_on_a_nonblocking_pipe() {
+        use std::io::Write;
+
+        let (read_end, mut write_end) = pipe();
+        platform::nonblocking_cloexec(&read_end).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            write_end.write_all(b"{\"jsonrpc\":\"2.0\"}\n").unwrap();
+            write_end
+        });
+        let mut reader = BufReader::new(read_end);
+        let complete = line(&mut reader, Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.as_slice(), b"{\"jsonrpc\":\"2.0\"}");
+        drop(writer.join().unwrap());
+
+        let (read_end, _write_end) = pipe();
+        platform::nonblocking_cloexec(&read_end).unwrap();
+        let mut reader = BufReader::new(read_end);
+        assert_eq!(
+            line(&mut reader, Instant::now() + Duration::from_millis(20)),
+            Ok(None)
+        );
     }
     fn pipe() -> (File, File) { platform::fixture::pipe() }
     #[test]

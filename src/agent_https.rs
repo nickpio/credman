@@ -24,6 +24,7 @@ const MAX_TOTAL_MS: u64 = 30_000;
 // Curl is stopped at total plus this margin. The owner admits one request at a
 // time, so a long timeout blocks every other request until then.
 const WALL_MARGIN_MS: u64 = 1_000;
+pub(crate) const MAX_WALL_TIMEOUT: Duration = Duration::from_millis(MAX_TOTAL_MS + WALL_MARGIN_MS);
 
 // No Debug implementations on configuration, credentials, or the private child state.
 #[derive(Clone, Deserialize)]

@@ -438,9 +438,14 @@ fn per_operation_serialization_work_is_pinned() {
     assert!(denied.is_err());
     assert_eq!(crate::agent::snapshot::serializations(), before);
 
-    // A real mutation currently serializes 3 times: twice in clock_only_difference, once when publishing.
-    // The per-operation mutated flag (follow-up change) is expected to lower this to 1.
+    // A real mutation serializes exactly once when publishing; commit compares state directly.
     let before = crate::agent::snapshot::serializations();
     f.owner.approve_task(&admin(), approval("c"), 5).unwrap();
-    assert_eq!(crate::agent::snapshot::serializations() - before, 3);
+    assert_eq!(crate::agent::snapshot::serializations() - before, 1);
+
+    // A cached/idempotent mutate retry within the clock-persist interval only advances
+    // the in-memory clock, so it performs no serialization at all.
+    let before = crate::agent::snapshot::serializations();
+    assert_eq!(f.owner.mutate(&agent("a"), f.ta, f.request, f.create.clone(), 6).unwrap(), f.receipt);
+    assert_eq!(crate::agent::snapshot::serializations() - before, 0);
 }
