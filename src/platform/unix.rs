@@ -881,7 +881,7 @@ pub(crate) mod fixture {
 mod tests {
     use super::fixture::{mode, pipe, private_directory, stream_pair, symlink};
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     #[test]
     fn create_only_rename_never_replaces_an_existing_name() {
@@ -966,6 +966,9 @@ mod tests {
         assert!(matches!(idle.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
         assert_eq!(write_timeout(&mut local, b"ping", Duration::from_secs(1)).unwrap(), 4);
         peer.write_all(b"done").unwrap();
+        // Linux resets the connection if the peer closes with unread data still queued.
+        let mut incoming = [0u8; 4];
+        peer.read_exact(&mut incoming).unwrap();
         drop(peer);
         assert_eq!(read_timeout(&mut local, &mut buffer, Duration::from_secs(1)).unwrap(), 4);
         assert_eq!(&buffer, b"done");

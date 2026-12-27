@@ -99,20 +99,41 @@ for relative in tracked:
     source_hashes[relative] = hashlib.sha256(data).hexdigest()
 
 
+def library_mounts():
+    mounts = ['--symlink', 'usr/lib', '/lib']
+    lib64 = Path('/usr/lib64')
+    if lib64.is_dir() and lib64.resolve() != Path('/usr/lib').resolve():
+        mounts += ['--symlink', 'usr/lib64', '/lib64']
+    else:
+        mounts += ['--symlink', 'usr/lib', '/lib64']
+    return mounts
+
+
 def sandbox(network=False):
     command = ['bwrap', '--die-with-parent', '--new-session', '--unshare-all']
     if network:
         command += ['--share-net']
-    command += ['--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/bin', '/sbin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--proc', '/proc', '--dev', '/dev', '--dir', '/etc', '--dir', '/home/tester', '--dir', '/run', '--clearenv', '--ro-bind', str(toolchain), '/opt/rust', '--ro-bind', str(source_root), '/repo', '--bind', str(work / 'cargo'), '/cargo', '--bind', str(work / 'target'), '/target', '--bind', str(work / 'tmp'), '/scratch', '--chdir', '/repo']
+    command += ['--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/bin', '/sbin', *library_mounts(), '--proc', '/proc', '--dev', '/dev', '--dir', '/etc', '--dir', '/home/tester', '--dir', '/run', '--clearenv', '--ro-bind', str(toolchain), '/opt/rust', '--ro-bind', str(source_root), '/repo', '--bind', str(work / 'cargo'), '/cargo', '--bind', str(work / 'target'), '/target', '--bind', str(work / 'tmp'), '/scratch', '--chdir', '/repo']
     for key, value in {'HOME': '/home/tester', 'CARGO_HOME': '/cargo', 'CARGO_TARGET_DIR': '/target', 'TMPDIR': '/scratch', 'PATH': '/opt/rust/bin:/usr/bin:/bin', 'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2', 'LANG': 'C.UTF-8'}.items():
         command += ['--setenv', key, value]
     if Path('/etc/ld.so.cache').is_file():
         command += ['--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache']
+    if Path('/etc/alternatives').is_dir():
+        command += ['--ro-bind', '/etc/alternatives', '/etc/alternatives']
     if network:
         command += ['--ro-bind', '/etc/resolv.conf', '/etc/resolv.conf', '--ro-bind', '/etc/hosts', '/etc/hosts']
-        cert = Path('/etc/ssl/cert.pem')
-        if cert.exists():
-            command += ['--ro-bind', str(cert.resolve()), '/etc/ssl/cert.pem', '--setenv', 'CARGO_HTTP_CAINFO', '/etc/ssl/cert.pem', '--setenv', 'SSL_CERT_FILE', '/etc/ssl/cert.pem']
+        if Path('/etc/ssl').is_dir():
+            command += ['--ro-bind', '/etc/ssl', '/etc/ssl']
+        cert = next((path for path in (
+            Path('/etc/ssl/cert.pem'),
+            Path('/etc/ssl/certs/ca-certificates.crt'),
+            Path('/etc/pki/tls/certs/ca-bundle.crt'),
+        ) if path.is_file()), None)
+        if cert is not None:
+            resolved = str(cert.resolve())
+            if not resolved.startswith('/etc/ssl/'):
+                command += ['--ro-bind', resolved, resolved]
+            command += ['--setenv', 'CARGO_HTTP_CAINFO', resolved, '--setenv', 'SSL_CERT_FILE', resolved]
     return command
 
 
