@@ -77,7 +77,8 @@ The supervisor launches the owner and transfers three distinct inherited
 descriptors (all above stdin/stdout/stderr, close-on-exec; unlisted
 descriptors are closed):
 
-- `--seed-fd` — the 12-word English BIP39 mnemonic that unlocks the store.
+- `--seed-fd` — the 24-word (256-bit, recommended) or 12-word (128-bit,
+  backward-compatible) English BIP39 mnemonic that unlocks the store.
 - `--config-fd` — supervisor JSON: `owner`, `workspace`, `admin_principal`,
   preconnected `peers`, optional `destinations`, `max_lifetime_secs`
   (default 300, range 60–86400), optional `idle_timeout_secs`.
@@ -311,8 +312,8 @@ credman admin --directory D --seed-fd S --identity-fd I rekey   --new-seed-fd N
 Backups are encrypted with either the seed or a separate passphrase
 (minimum 16 characters). Restore validates the full backup, refuses an
 existing store image, and revokes all prior tasks and grants — fresh
-approval is required afterwards. `rekey` re-encrypts under a new 12-word
-seed with a fresh salt through the normal publication gate.
+approval is required afterwards. `rekey` re-encrypts under a new 12-word or
+24-word seed with a fresh salt through the normal publication gate.
 
 ### Commands and exit codes
 
@@ -341,11 +342,13 @@ Enforced boundaries, in brief (full detail in
 [SECURITY.md](SECURITY.md) and the
 [threat model](docs/agent-native/THREAT-MODEL.md)):
 
-- **Encryption** — Argon2id-derived keys (new images: 64 MiB, 3 iterations,
-  1 lane; headers requesting under 19 MiB are rejected) with AES-256-GCM,
-  random 16-byte salt, fresh 12-byte nonce per image. Header v3 binds magic,
-  version, KDF params, and salt as associated data. v2 images still open
-  and are rewritten as v3 on next publication.
+- **Encryption** — Argon2id-derived 256-bit keys from a 24-word (256-bit,
+  recommended) or 12-word (128-bit, backward-compatible) English BIP39 seed
+  (new images: 64 MiB, 3 iterations, 1 lane; headers requesting under 19 MiB
+  are rejected) with AES-256-GCM, random 16-byte salt, fresh 12-byte nonce
+  per image. Header v3 binds magic, version, KDF params, and salt as
+  associated data. v2 images still open and are rewritten as v3 on next
+  publication.
 - **Files** — store dir `0700`, files `0600` regular single-link, symlinks
   never followed, exclusive owner lock held for the whole session,
   temp-file + fsync + atomic rename + directory sync publication. Ambiguous

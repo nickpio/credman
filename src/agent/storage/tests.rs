@@ -430,6 +430,56 @@ fn rekey_replaces_the_seed_and_interruption_stays_recoverable() {
 }
 
 #[test]
+fn legacy_twelve_word_vault_opens_and_rekeys_to_twenty_four_word_seed() {
+    let dir = private_directory();
+    let seed12 = crypto::generate_mnemonic_12().unwrap();
+    assert_eq!(seed12.split_whitespace().count(), 12);
+    let mut owner = DurableVault::create(dir.path(), &seed12).unwrap();
+    let a = approval("a");
+    let ta = a.id;
+    owner.approve_task(&admin(), a, 1).unwrap();
+    let receipt = owner.mutate(&agent("a"), ta, Uuid::new_v4(), Mutation::Create {
+        kind: CredentialKind::Login,
+        values: input(&[(Field::Username, "legacy-user"), (Field::Password, "FAKE-legacy-password")]),
+    }, 2).unwrap();
+    drop(owner);
+
+    let mut owner = DurableVault::open(dir.path(), &seed12).unwrap();
+    assert_eq!(
+        owner.read_secret(&agent("a"), ta, receipt.record, fields(&[Field::Password]), 3).unwrap().expose()[&Field::Password],
+        "FAKE-legacy-password"
+    );
+
+    // Unsupported BIP39 word count (15 words) must be rejected by rekey.
+    let seed15 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon address";
+    assert_eq!(owner.rekey(&admin(), seed15).unwrap_err(), Error::Invalid);
+
+    // Upgrade from 12-word seed to 24-word seed.
+    let seed24 = crypto::generate_mnemonic().unwrap();
+    assert_eq!(seed24.split_whitespace().count(), 24);
+    owner.rekey(&admin(), &seed24).unwrap();
+    drop(owner);
+    assert!(DurableVault::open(dir.path(), &seed12).is_err());
+    let mut owner = DurableVault::open(dir.path(), &seed24).unwrap();
+    assert_eq!(
+        owner.read_secret(&agent("a"), ta, receipt.record, fields(&[Field::Password]), 4).unwrap().expose()[&Field::Password],
+        "FAKE-legacy-password"
+    );
+
+    // Interrupted rekey from 24-word to 12-word (and vice versa) remains recoverable under the replacement seed.
+    let replacement12 = crypto::generate_mnemonic_12().unwrap();
+    owner.store.fault = Some(FaultPoint::AfterIntent);
+    assert_eq!(owner.rekey(&admin(), &replacement12).unwrap_err(), Error::RecoveryRequired);
+    drop(owner);
+    assert!(matches!(DurableVault::open(dir.path(), &seed24), Err(Error::RecoveryRequired)));
+    let recovered = DurableVault::recover(dir.path(), &replacement12, &admin(), &mut || 5).unwrap();
+    assert_eq!(recovered.app.records[&receipt.record].values.0[&Field::Password].as_str(), "FAKE-legacy-password");
+    drop(recovered);
+    assert!(DurableVault::open(dir.path(), &seed24).is_err());
+    assert!(DurableVault::open(dir.path(), &replacement12).is_ok());
+}
+
+#[test]
 fn per_operation_serialization_work_is_pinned() {
     let mut f = fixture();
     // A denied call at a later time only advances the clock. That fast path must not serialize.

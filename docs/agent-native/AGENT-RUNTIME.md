@@ -33,7 +33,7 @@ credman serve --directory DIRECTORY --seed-fd SEED_FD --config-fd CONFIG_FD --ad
 credman mcp --session-file PATH
 ```
 
-`DIRECTORY` is an existing absolute directory, owned by the effective user with mode `0700`. `--create` initializes a store without replacing state. A seed is a 12-word English BIP39 mnemonic supplied through a private descriptor. The descriptor arguments identify resources already opened by the supervisor; they do not contain secret values.
+`DIRECTORY` is an existing absolute directory, owned by the effective user with mode `0700`. `--create` initializes a store without replacing state. A seed is a 24-word (256-bit, recommended for new vaults) or 12-word (128-bit, supported for existing vaults) English BIP39 mnemonic supplied through a private descriptor. The descriptor arguments identify resources already opened by the supervisor; they do not contain secret values.
 
 Seed, configuration, and administration descriptors must be distinct and above stdin, stdout, and stderr. Administration and workload sockets cannot alias. Input descriptors close after reading, unlisted descriptors close, and retained descriptors are close-on-exec.
 
@@ -162,7 +162,7 @@ Backups use either a seed or a separate passphrase. A destination store can use 
 
 After restore or recovery, approve fresh human and recipient tasks. Use the human task to grant access to an existing record before reading or using it. Recovery requires matching human scope, the seed, and valid retained encrypted evidence. It settles unfinished delivery conservatively and revokes authority.
 
-`rekey` checks the same human scope, validates the new 12-word mnemonic, and re-encrypts the current image with a fresh salt. Publication uses the normal intent gate. After an interrupted rekey, run `recover` with the new seed. The previous seed cannot open the replacement image.
+`rekey` checks the same human scope, validates the new 12-word or 24-word mnemonic, and re-encrypts the current image with a fresh salt (including upgrading a 12-word vault to a 24-word seed). Publication uses the normal intent gate. After an interrupted rekey, run `recover` with the new seed. The previous seed cannot open the replacement image.
 
 ## Storage
 

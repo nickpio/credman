@@ -93,23 +93,35 @@ impl VaultKey {
     }
 }
 
-/// Generate a BIP39 12-word English mnemonic (128-bit entropy) for synthetic tests.
+/// Generate a BIP39 English mnemonic with the requested entropy length for synthetic tests.
 #[cfg(test)]
-pub fn generate_mnemonic() -> Result<String, CryptoError> {
-    let mut entropy = Zeroizing::new([0u8; 16]);
+fn generate_mnemonic_with_entropy<const N: usize>() -> Result<String, CryptoError> {
+    let mut entropy = Zeroizing::new([0u8; N]);
     OsRng.fill_bytes(entropy.as_mut());
     let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
         .map_err(|e| CryptoError::InvalidMnemonic(e.to_string()))?;
     Ok(mnemonic.to_string())
 }
 
+/// Generate a BIP39 24-word English mnemonic (256-bit entropy) for synthetic tests.
+#[cfg(test)]
+pub fn generate_mnemonic() -> Result<String, CryptoError> {
+    generate_mnemonic_with_entropy::<32>()
+}
+
+/// Generate a legacy BIP39 12-word English mnemonic (128-bit entropy) for compatibility tests.
+#[cfg(test)]
+pub fn generate_mnemonic_12() -> Result<String, CryptoError> {
+    generate_mnemonic_with_entropy::<16>()
+}
+
 fn parse_mnemonic(phrase: &str) -> Result<Mnemonic, CryptoError> {
     let lowered = Zeroizing::new(phrase.to_lowercase());
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, &lowered)
         .map_err(|e| CryptoError::InvalidMnemonic(e.to_string()))?;
-    if mnemonic.word_count() != 12 {
+    if !matches!(mnemonic.word_count(), 12 | 24) {
         return Err(CryptoError::InvalidMnemonic(
-            "seed phrase must be exactly 12 BIP39 words".into(),
+            "seed phrase must be 12 or 24 BIP39 words".into(),
         ));
     }
     Ok(mnemonic)
@@ -188,59 +200,91 @@ mod tests {
 
     #[test]
     fn mnemonic_roundtrip_validate() {
-        let phrase = generate_mnemonic().unwrap();
-        assert_eq!(phrase.split_whitespace().count(), 12);
-        validate_mnemonic(&phrase).unwrap();
+        let phrase24 = generate_mnemonic().unwrap();
+        assert_eq!(phrase24.split_whitespace().count(), 24);
+        validate_mnemonic(&phrase24).unwrap();
+
+        let phrase12 = generate_mnemonic_12().unwrap();
+        assert_eq!(phrase12.split_whitespace().count(), 12);
+        validate_mnemonic(&phrase12).unwrap();
+
+        // Standard BIP39 all-zero test vectors (128-bit and 256-bit entropy).
+        let vector12 = format!("{} about", ["abandon"; 11].join(" "));
+        let vector24 = format!("{} art", ["abandon"; 23].join(" "));
+        validate_mnemonic(&vector12).unwrap();
+        validate_mnemonic(&vector24).unwrap();
     }
 
     #[test]
-    fn rejects_non_twelve_word_phrase() {
-        // Valid BIP39 24-word mnemonic must still be rejected by credman.
-        let mut entropy = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(entropy.as_mut());
-        let long = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
-            .unwrap()
-            .to_string();
-        assert_eq!(long.split_whitespace().count(), 24);
-        let err = validate_mnemonic(&long).unwrap_err();
-        assert!(err.to_string().contains("12"));
+    fn rejects_unsupported_word_counts_and_invalid_checksums() {
+        // Valid BIP39 mnemonics with word counts other than 12 or 24 must be rejected.
+        for (entropy_len, expected_words) in [(20usize, 15usize), (24, 18), (28, 21)] {
+            let mut entropy = Zeroizing::new(vec![0u8; entropy_len]);
+            OsRng.fill_bytes(entropy.as_mut());
+            let phrase = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
+                .unwrap()
+                .to_string();
+            assert_eq!(phrase.split_whitespace().count(), expected_words);
+            let err = validate_mnemonic(&phrase).unwrap_err();
+            assert!(err.to_string().contains("12 or 24"));
+        }
+
+        // Invalid checksums for both 12-word and 24-word phrases must be rejected.
+        let bad_12 = ["abandon"; 12].join(" ");
+        assert!(validate_mnemonic(&bad_12).is_err());
+
+        let bad_24 = ["abandon"; 24].join(" ");
+        assert!(validate_mnemonic(&bad_24).is_err());
+
+        // Non-BIP39 word counts and empty phrases must be rejected.
+        for bad in [
+            String::new(),
+            ["abandon"; 11].join(" "),
+            ["abandon"; 13].join(" "),
+            ["abandon"; 23].join(" "),
+            ["abandon"; 25].join(" "),
+        ] {
+            assert!(validate_mnemonic(&bad).is_err());
+        }
     }
 
     #[test]
     fn mnemonic_case_and_whitespace_normalize_to_same_key() {
-        let canonical = generate_mnemonic().unwrap();
-        let messy = format!(
-            "  {}  ",
-            canonical
-                .split_whitespace()
-                .map(str::to_uppercase)
-                .collect::<Vec<_>>()
-                .join("   \t\n ")
-        );
-        validate_mnemonic(&messy).unwrap();
         let salt = random_salt();
         let params = KdfParams {
             m_kib: 16,
             t_cost: 1,
             p_cost: 1,
         };
-        let a = derive_key(&canonical, &salt, &params).unwrap();
-        let b = derive_key(&messy, &salt, &params).unwrap();
-        assert_eq!(a.as_bytes(), b.as_bytes());
+        for canonical in [generate_mnemonic().unwrap(), generate_mnemonic_12().unwrap()] {
+            let messy = format!(
+                "  {}  ",
+                canonical
+                    .split_whitespace()
+                    .map(str::to_uppercase)
+                    .collect::<Vec<_>>()
+                    .join("   \t\n ")
+            );
+            validate_mnemonic(&messy).unwrap();
+            let a = derive_key(&canonical, &salt, &params).unwrap();
+            let b = derive_key(&messy, &salt, &params).unwrap();
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
     }
 
     #[test]
     fn encrypt_decrypt_roundtrip() {
-        let phrase = generate_mnemonic().unwrap();
         let salt = random_salt();
         let params = KdfParams::current();
-        let key = derive_key(&phrase, &salt, &params).unwrap();
-        let nonce = random_nonce();
-        let pt = b"hello vault";
-        let ct = encrypt(&key, &nonce, pt, b"header").unwrap();
-        let out = decrypt(&key, &nonce, &ct, b"header").unwrap();
-        assert_eq!(out.as_slice(), pt.as_slice());
-        assert!(decrypt(&key, &nonce, &ct, b"other-header").is_err());
+        for phrase in [generate_mnemonic().unwrap(), generate_mnemonic_12().unwrap()] {
+            let key = derive_key(&phrase, &salt, &params).unwrap();
+            let nonce = random_nonce();
+            let pt = b"hello vault";
+            let ct = encrypt(&key, &nonce, pt, b"header").unwrap();
+            let out = decrypt(&key, &nonce, &ct, b"header").unwrap();
+            assert_eq!(out.as_slice(), pt.as_slice());
+            assert!(decrypt(&key, &nonce, &ct, b"other-header").is_err());
+        }
     }
 
     #[test]
