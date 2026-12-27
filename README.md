@@ -9,6 +9,12 @@ Agent-native credential vault with scoped sharing and private HTTPS use.
 > Agents receive scoped, expiring permission to **use** a credential.
 > They never receive the credential.
 
+## Demo
+
+[![credman demo preview](docs/assets/credman-demo-preview.gif)](docs/assets/credman-demo.mp4)
+
+Preview loops key moments — click through for the full 1080p narrated video, with audio (41s).
+
 ## Why this exists
 
 Giving an AI agent a raw API key means the key lands in transcripts, tool
