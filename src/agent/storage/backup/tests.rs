@@ -179,3 +179,36 @@ fn authenticated_duplicate_secret_fields_refuse_restore_before_publication() {
         }
     }
 }
+
+#[test]
+fn backup_and_restore_support_both_twelve_and_twenty_four_word_seeds() {
+    let f = fixture();
+    assert_eq!(f.seed.split_whitespace().count(), 24);
+    let seed12 = crypto::generate_mnemonic_12().unwrap();
+    assert_eq!(seed12.split_whitespace().count(), 12);
+
+    // Export a 24-word vault using a 12-word backup seed and restore into a 12-word vault.
+    let backup12 = f.owner.export_backup(&admin(), BackupSecret::Seed(&seed12)).unwrap();
+    let dir12 = destination();
+    let restored12 = DurableVault::restore_backup(
+        dir12.path(), &seed12, &admin(), &backup12, BackupSecret::Seed(&seed12), 4,
+    ).unwrap();
+    assert_eq!(
+        restored12.app.records[&f.receipt.record].values.0[&Field::Password].as_str(),
+        "FAKE-canary-password"
+    );
+
+    // Export the 12-word vault using a 24-word backup seed and restore into a 24-word vault.
+    let seed24 = crypto::generate_mnemonic().unwrap();
+    let backup24 = restored12.export_backup(&admin(), BackupSecret::Seed(&seed24)).unwrap();
+    let dir24 = destination();
+    let restored24 = DurableVault::restore_backup(
+        dir24.path(), &seed24, &admin(), &backup24, BackupSecret::Seed(&seed24), 5,
+    ).unwrap();
+    assert_eq!(
+        restored24.app.records[&f.receipt.record].values.0[&Field::Password].as_str(),
+        "FAKE-canary-password"
+    );
+    drop(restored24);
+    assert!(DurableVault::open(dir24.path(), &seed24).is_ok());
+}

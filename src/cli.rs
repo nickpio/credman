@@ -104,7 +104,7 @@ enum AdminCommands {
         backup_fd: i32,
     },
     Recover,
-    /// Re-encrypt the vault with a new 12-word seed and a fresh salt
+    /// Re-encrypt the vault with a new 12-word or 24-word seed and a fresh salt
     Rekey {
         #[arg(long)]
         new_seed_fd: i32,

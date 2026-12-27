@@ -12,7 +12,7 @@ Host-capable agents running under the human's Unix UID are not isolated principa
 
 ## Encryption and private resources
 
-The shared crypto implementation uses Argon2id, a random 16-byte salt, a 256-bit key, and AES-256-GCM with a fresh 12-byte nonce for each encrypted image. Header values and lengths are bounded before expensive processing. Header version 3 binds the magic, version, KDF parameters, and salt as AES-256-GCM associated data. Version 2 store images and version 2 backups still decrypt, and the next publication rewrites them as version 3. A header must request at least 19 MiB of Argon2id memory; new images use 64 MiB, three iterations, and one lane. Backup envelopes also authenticate their version, secret kind, KDF parameters, and salt inside the ciphertext.
+The shared crypto implementation accepts 24-word (256-bit entropy) or 12-word (128-bit entropy) English BIP39 mnemonics and rejects other word counts or invalid checksums. New vaults should use a 24-word seed so root seed entropy matches the 256-bit symmetric key (~128-bit post-quantum security under Grover's algorithm instead of ~64-bit with 12 words); 12-word seeds remain supported for existing vaults and can be upgraded via `rekey`. Key derivation uses Argon2id with a random 16-byte salt to produce a 256-bit key for AES-256-GCM with a fresh 12-byte nonce for each encrypted image. Header values and lengths are bounded before expensive processing. Header version 3 binds the magic, version, KDF parameters, and salt as AES-256-GCM associated data. Version 2 store images and version 2 backups still decrypt, and the next publication rewrites them as version 3. A header must request at least 19 MiB of Argon2id memory; new images use 64 MiB, three iterations, and one lane. Backup envelopes also authenticate their version, secret kind, KDF parameters, and salt inside the ciphertext.
 
 The seed and supervisor configuration enter through distinct inherited descriptors above stdin, stdout, and stderr. Workload and administration sockets cannot alias. Transferred descriptors are close-on-exec, and unlisted descriptors are closed. Unlock material stays outside command arguments and environment variables.
 
@@ -62,7 +62,7 @@ Encrypted backups support a seed or a separate passphrase. The destination store
 
 Explicit recovery requires human context, matching scope, the seed, and valid retained encrypted evidence. Recovery revokes authority and resolves unfinished delivery outcomes conservatively. Tests with crafted journals and injected publication failures do not reproduce arbitrary disk failure or power loss.
 
-`credman admin ... rekey --new-seed-fd K` validates a new 12-word mnemonic, derives a new key with a fresh salt, and publishes through the same intent gate. The snapshot records the SHA-256 of the previous ciphertext. After an interrupted rekey, recover with the new seed. The previous seed cannot open the replacement image.
+`credman admin ... rekey --new-seed-fd K` validates a new 12-word or 24-word mnemonic, derives a new key with a fresh salt, and publishes through the same intent gate. The snapshot records the SHA-256 of the previous ciphertext. After an interrupted rekey, recover with the new seed. The previous seed cannot open the replacement image.
 
 Keep encrypted backups and their secrets separate. An administrative recovery command does not recover a lost seed or authenticate the human who supplied JSON identity labels. Those responsibilities remain with the trusted integration.
 

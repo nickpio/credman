@@ -381,7 +381,7 @@ impl DurableVault {
         }
     }
 
-    /// Re-encrypt the sealed image under a new 12-word seed and a fresh salt. Publication is the normal intent gate.
+    /// Re-encrypt the sealed image under a new 12-word or 24-word seed and a fresh salt. Publication is the normal intent gate.
     pub(crate) fn rekey(&mut self, admin: &AuthenticatedContext, new_mnemonic: &str) -> Result<(), Error> {
         self.ready()?;
         backup::admin_scope(&self.app, admin)?;
