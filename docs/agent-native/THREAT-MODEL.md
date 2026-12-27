@@ -66,4 +66,4 @@ Consequences outside Linux:
 - Corrupt snapshots and backups fail closed. Publication faults preserve recovery evidence, and human recovery settles incomplete attempts conservatively.
 - Restored records remain accessible only after fresh task approval and grants. Offline administration closes unrelated inherited descriptors.
 
-The [verification commands](../../README.md#verify) exercise these paths with synthetic data. They do not prove hostile-host safety, cryptographic correctness, storage rollback resistance, power-loss behavior, or per-worker resource limits. See [security](../../SECURITY.md) for operational constraints.
+The [verification commands](../../README.md#development-and-testing) exercise these paths with synthetic data. They do not prove hostile-host safety, cryptographic correctness, storage rollback resistance, power-loss behavior, or per-worker resource limits. See [security](../../SECURITY.md) for operational constraints.
