@@ -11,9 +11,9 @@ Agent-native credential vault with scoped sharing and private HTTPS use.
 
 ## Demo
 
-[![credman demo preview](docs/assets/credman-demo-preview.gif)](docs/assets/credman-demo.mp4)
+https://github.com/user-attachments/assets/fc0ab41b-807e-41cc-8b50-6bbce714ebb8
 
-Preview loops key moments — click through for the full 1080p narrated video, with audio (41s).
+Full 1080p narrated walkthrough with audio (41s).
 
 ## Why this exists
 
